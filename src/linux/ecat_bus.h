@@ -1,0 +1,120 @@
+#ifndef __LINUX_ECAT_BUS_H
+#define __LINUX_ECAT_BUS_H
+// EtherCAT bus abstraction (real SOEM backend or built-in simulator)
+//
+// Copyright (C) 2026  huyphuc92
+//
+// This file may be distributed under the terms of the GNU GPLv3 license.
+//
+// This header (and ecat_bus_soem.c / ecat_bus_sim.c) does not depend on
+// any Klipper headers so that it can also be used by the standalone
+// test program in scripts/ethercat/ecat_test.c.
+
+#include <stdint.h> // uint16_t
+
+#define ECAT_MAX_SLAVES 8
+
+// Process data written to each CiA 402 drive every cycle (RxPDO)
+struct ecat_pdo_out {
+    uint16_t controlword;       // 6040h
+    int32_t target_position;    // 607Ah
+};
+
+// Process data read from each CiA 402 drive every cycle (TxPDO)
+struct ecat_pdo_in {
+    uint16_t error_code;        // 603Fh
+    uint16_t statusword;        // 6041h
+    int32_t position_actual;    // 6064h
+    int32_t following_error;    // 60F4h
+    uint32_t digital_inputs;    // 60FDh
+};
+
+struct ecat_bus_config {
+    const char *ifname;         // network interface ("eth0") or "sim"
+    uint32_t cycle_ns;          // cycle time in nanoseconds
+    int use_dc;                 // enable Distributed Clocks SYNC0
+    int32_t sync0_shift_ns;     // SYNC0 shift
+};
+
+struct ecat_bus_ops {
+    const char *name;
+    // Scan the bus, configure PDO mapping and CSP mode, enter SAFE-OP.
+    // Returns number of slaves found or negative on error (errbuf
+    // contains a human readable reason).
+    int (*init)(const struct ecat_bus_config *cfg, char *errbuf, int errlen);
+    // Request OPERATIONAL state.  Cyclic exchange must already be
+    // running in another thread.  Returns 0 on success.
+    int (*go_op)(char *errbuf, int errlen);
+    // Write outputs, send/receive one process data frame and read inputs.
+    // Returns 0 on success, -1 if the working counter was wrong.
+    int (*exchange)(const struct ecat_pdo_out *out, struct ecat_pdo_in *in
+                    , int count);
+    // Return the last DC reference time (ns) or 0 if no DC
+    int64_t (*dc_time)(void);
+    // Check (non-realtime) that all slaves are still OPERATIONAL.
+    // Returns 0 if ok.
+    int (*check_state)(char *errbuf, int errlen);
+    // Return bus to INIT and close the socket
+    void (*close)(void);
+};
+
+extern const struct ecat_bus_ops ecat_bus_sim;
+extern const struct ecat_bus_ops ecat_bus_soem;
+
+// Simulator test hooks (only meaningful for ecat_bus_sim)
+void ecat_sim_inject_fault(int slave, uint16_t error_code);
+void ecat_sim_set_inputs(int slave, uint32_t digital_inputs);
+
+// CiA 402 helpers (shared by klipper_mcu and the standalone test program)
+enum {
+    CIA402_NOT_READY, CIA402_SWITCH_ON_DISABLED, CIA402_READY_TO_SWITCH_ON,
+    CIA402_SWITCHED_ON, CIA402_OPERATION_ENABLED, CIA402_QUICK_STOP_ACTIVE,
+    CIA402_FAULT_REACTION_ACTIVE, CIA402_FAULT,
+};
+
+enum {
+    CW_DISABLE_VOLTAGE = 0x0000, CW_QUICK_STOP = 0x0002,
+    CW_SHUTDOWN = 0x0006, CW_SWITCH_ON = 0x0007, CW_ENABLE_OPERATION = 0x000f,
+    CW_FAULT_RESET = 0x0080,
+};
+
+static inline int
+cia402_state(uint16_t sw)
+{
+    if ((sw & 0x4f) == 0x00) return CIA402_NOT_READY;
+    if ((sw & 0x4f) == 0x40) return CIA402_SWITCH_ON_DISABLED;
+    if ((sw & 0x6f) == 0x21) return CIA402_READY_TO_SWITCH_ON;
+    if ((sw & 0x6f) == 0x23) return CIA402_SWITCHED_ON;
+    if ((sw & 0x6f) == 0x27) return CIA402_OPERATION_ENABLED;
+    if ((sw & 0x6f) == 0x07) return CIA402_QUICK_STOP_ACTIVE;
+    if ((sw & 0x4f) == 0x0f) return CIA402_FAULT_REACTION_ACTIVE;
+    if ((sw & 0x4f) == 0x08) return CIA402_FAULT;
+    return CIA402_NOT_READY;
+}
+
+// Return the controlword needed to move one step closer to the
+// requested state ("enable" true = Operation enabled, false = Ready to
+// switch on).  'cycle' is used to toggle the fault reset bit.
+static inline uint16_t
+cia402_next_controlword(uint16_t sw, int enable, uint32_t cycle)
+{
+    switch (cia402_state(sw)) {
+    case CIA402_FAULT:
+        // Fault reset is triggered on a rising edge of bit 7
+        return (cycle & 0x10) ? CW_FAULT_RESET : CW_DISABLE_VOLTAGE;
+    case CIA402_SWITCH_ON_DISABLED:
+        return CW_SHUTDOWN;
+    case CIA402_READY_TO_SWITCH_ON:
+        return enable ? CW_SWITCH_ON : CW_SHUTDOWN;
+    case CIA402_SWITCHED_ON:
+        return enable ? CW_ENABLE_OPERATION : CW_SHUTDOWN;
+    case CIA402_OPERATION_ENABLED:
+        return enable ? CW_ENABLE_OPERATION : CW_SHUTDOWN;
+    case CIA402_QUICK_STOP_ACTIVE:
+        return CW_DISABLE_VOLTAGE;
+    default:
+        return CW_DISABLE_VOLTAGE;
+    }
+}
+
+#endif // ecat_bus.h

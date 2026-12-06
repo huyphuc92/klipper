@@ -78,6 +78,14 @@ timespec_read(void)
 
 DECL_CONSTANT("CLOCK_FREQ", CONFIG_CLOCK_FREQ);
 
+// Convert a CLOCK_MONOTONIC time to a counter value (may be called from
+// other threads, for example the EtherCAT realtime thread)
+uint32_t
+linux_timespec_to_clock(const struct timespec *ts)
+{
+    return timespec_to_time(*ts);
+}
+
 // Check if a given time has past
 int
 timer_check_periodic(uint32_t *ts)

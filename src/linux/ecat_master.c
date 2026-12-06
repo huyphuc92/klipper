@@ -1,0 +1,624 @@
+// EtherCAT master running inside klipper_mcu (realtime cyclic thread)
+//
+// Copyright (C) 2026  huyphuc92
+//
+// This file may be distributed under the terms of the GNU GPLv3 license.
+//
+// Threads:
+//  - Klipper command thread (the normal klipper_mcu main loop): receives
+//    queue_step etc. and pushes them into per-axis lock free rings
+//    (ecat_stepper.c).  A periodic timer polls the realtime thread for
+//    errors and turns them into a Klipper shutdown.
+//  - "ecat-mgmt" thread: brings the bus up (scan, PDO mapping, CSP mode,
+//    DC, SAFE-OP -> OP) and later checks slave states.  Not realtime.
+//  - "ecat-rt" thread: SCHED_FIFO, pinned to one CPU.  Every cycle it
+//    converts the queued step sequence into an absolute position for each
+//    drive (607Ah), runs the CiA 402 state machine and exchanges process
+//    data with the drives.
+
+#define _GNU_SOURCE
+#include <errno.h> // EINTR
+#include <pthread.h> // pthread_create
+#include <sched.h> // cpu_set_t
+#include <signal.h> // sigfillset
+#include <stdio.h> // snprintf
+#include <string.h> // memset
+#include <time.h> // clock_nanosleep
+#include "autoconf.h" // CONFIG_CLOCK_FREQ
+#include "basecmd.h" // oid_alloc
+#include "board/misc.h" // timer_read_time
+#include "command.h" // DECL_COMMAND
+#include "sched.h" // DECL_TASK
+#include "ecat.h" // struct ecat_axis
+#include "ecat_bus.h" // ecat_bus_sim
+#include "internal.h" // NSECS
+
+enum {
+    BS_IDLE, BS_STARTING, BS_SAFEOP, BS_OP, BS_ERROR,
+};
+
+enum {
+    EE_NONE, EE_BUS_INIT, EE_BUS_OP, EE_BUS_LOST, EE_SLAVE_STATE,
+    EE_NO_SLAVE, EE_SERVO_FAULT, EE_ENABLE_TIMEOUT, EE_MOVE_DISABLED,
+    EE_TOO_FAR_PAST, EE_RT_SETUP,
+};
+
+#define WKC_ERROR_LIMIT 3
+#define ENABLE_TIMEOUT_NS 3000000000LL
+#define PAST_LIMIT_US 5000
+
+static struct {
+    // Configuration (written once by command thread before threads start)
+    char ifname[64];
+    struct ecat_bus_config cfg;
+    const struct ecat_bus_ops *bus;
+    int cpu, priority;
+    int configured;
+    // Axes
+    struct ecat_axis *axes[ECAT_MAX_SLAVES];
+    atomic_int axis_count;
+    // Thread state
+    pthread_t rt_thread, mgmt_thread;
+    atomic_int bus_state, slave_count, rt_running, rt_is_realtime;
+    atomic_int mcu_shutdown;
+    // Error reporting (first error wins)
+    atomic_int error, error_reported;
+    int error_slave;
+    uint32_t error_value;
+    char error_msg[96];
+    // Statistics
+    atomic_uint cycles, wkc_errors, max_latency_ns, last_latency_ns;
+    atomic_int dc_error_ns;
+    // Command thread polling
+    struct timer poll_timer;
+} Ecat;
+
+static struct task_wake ecat_wake;
+
+/****************************************************************
+ * Error handling
+ ****************************************************************/
+
+static void
+ecat_set_error(int code, int slave, uint32_t value, const char *msg)
+{
+    int expected = EE_NONE;
+    if (atomic_load(&Ecat.error))
+        return;
+    Ecat.error_slave = slave;
+    Ecat.error_value = value;
+    snprintf(Ecat.error_msg, sizeof(Ecat.error_msg), "%s", msg ? msg : "");
+    atomic_compare_exchange_strong(&Ecat.error, &expected, code);
+    atomic_store(&Ecat.bus_state, BS_ERROR);
+}
+
+/****************************************************************
+ * Step sequence evaluation (realtime thread)
+ ****************************************************************/
+
+static void
+axis_discard_queue(struct ecat_axis *a, uint32_t until_head)
+{
+    atomic_store_explicit(&a->ring_tail, until_head, memory_order_release);
+    a->active = 0;
+    a->count = 0;
+}
+
+// Advance the virtual stepper of an axis up to 'clock'
+static void
+axis_advance(struct ecat_axis *a, uint32_t clock, uint32_t past_ticks)
+{
+    // Handle stop (homing trigger / shutdown) requests
+    uint32_t seq = atomic_load_explicit(&a->stop_seq, memory_order_acquire);
+    if (seq != a->rt_stop_seq) {
+        a->rt_stop_seq = seq;
+        axis_discard_queue(a, atomic_load(&a->stop_head));
+    }
+    for (;;) {
+        if (!a->active) {
+            uint32_t tail = atomic_load_explicit(&a->ring_tail
+                                                 , memory_order_relaxed);
+            uint32_t head = atomic_load_explicit(&a->ring_head
+                                                 , memory_order_acquire);
+            if (tail == head)
+                return;
+            struct ecat_move *m = &a->ring[tail & (ECAT_RING_SIZE-1)];
+            if (m->type == EM_RESET) {
+                a->next_step_time = m->interval;
+            } else {
+                a->next_step_time += m->interval;
+                a->interval = m->interval + m->add;
+                a->add = m->add;
+                a->count = m->count;
+                a->dir = m->dir;
+                a->active = 1;
+            }
+            atomic_store_explicit(&a->ring_tail, tail + 1
+                                  , memory_order_release);
+            continue;
+        }
+        // Take all steps due at or before 'clock'
+        if ((int32_t)(a->next_step_time - clock) > 0)
+            return;
+        if ((int32_t)(clock - a->next_step_time) > (int32_t)past_ticks)
+            ecat_set_error(EE_TOO_FAR_PAST, a->slave, 0, NULL);
+        a->step_pos += a->dir ? 1 : -1;
+        if (--a->count) {
+            a->next_step_time += a->interval;
+            a->interval += a->add;
+        } else {
+            a->active = 0;
+        }
+    }
+}
+
+static int32_t
+axis_counts(struct ecat_axis *a)
+{
+    int64_t v = a->step_pos * a->num;
+    // Round to nearest
+    if (v >= 0)
+        v = (v + a->den / 2) / a->den;
+    else
+        v = -((-v + a->den / 2) / a->den);
+    return (int32_t)v;
+}
+
+/****************************************************************
+ * Realtime thread
+ ****************************************************************/
+
+static void
+ts_add_ns(struct timespec *ts, int64_t ns)
+{
+    int64_t t = (int64_t)ts->tv_nsec + ns;
+    while (t >= NSECS) {
+        t -= NSECS;
+        ts->tv_sec++;
+    }
+    while (t < 0) {
+        t += NSECS;
+        ts->tv_sec--;
+    }
+    ts->tv_nsec = t;
+}
+
+static int64_t
+ts_diff_ns(const struct timespec *a, const struct timespec *b)
+{
+    return ((int64_t)a->tv_sec - b->tv_sec) * NSECS
+        + (a->tv_nsec - b->tv_nsec);
+}
+
+// PI controller aligning the Linux cycle with the DC SYNC0 event
+static int64_t
+dc_sync(int64_t reftime, int64_t cycle, int64_t sync_offset
+        , int64_t *integral)
+{
+    int64_t delta = (reftime - sync_offset) % cycle;
+    if (delta > cycle / 2)
+        delta -= cycle;
+    int64_t err = -delta;
+    *integral += err;
+    atomic_store(&Ecat.dc_error_ns, (int)err);
+    return (int64_t)(err * 0.01 + *integral * 0.00002);
+}
+
+static void *
+ecat_rt_thread(void *arg)
+{
+    struct ecat_pdo_out out[ECAT_MAX_SLAVES];
+    struct ecat_pdo_in in[ECAT_MAX_SLAVES];
+    memset(out, 0, sizeof(out));
+    memset(in, 0, sizeof(in));
+    int nslaves = atomic_load(&Ecat.slave_count);
+    int64_t cycle_ns = Ecat.cfg.cycle_ns, toff = 0, dc_integral = 0;
+    uint32_t past_ticks = PAST_LIMIT_US * (CONFIG_CLOCK_FREQ / 1000000);
+    uint32_t enable_timeout = ENABLE_TIMEOUT_NS / cycle_ns;
+    int wkc_bad = 0, have_inputs = 0, shutdown_done = 0;
+    uint32_t cycle = 0;
+
+    struct timespec wake;
+    clock_gettime(CLOCK_MONOTONIC, &wake);
+    // Start on a whole millisecond
+    wake.tv_nsec = (wake.tv_nsec / 1000000 + 1) * 1000000;
+    ts_add_ns(&wake, 0);
+
+    while (atomic_load(&Ecat.rt_running)) {
+        ts_add_ns(&wake, cycle_ns + toff);
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, NULL)
+               == EINTR)
+            ;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t lat = ts_diff_ns(&now, &wake);
+        if (lat < 0)
+            lat = 0;
+        atomic_store(&Ecat.last_latency_ns, lat);
+        if (cycle > 100 && lat > atomic_load(&Ecat.max_latency_ns))
+            atomic_store(&Ecat.max_latency_ns, lat);
+        cycle++;
+        atomic_store(&Ecat.cycles, cycle);
+
+        uint32_t clock = linux_timespec_to_clock(&wake);
+        int is_op = atomic_load(&Ecat.bus_state) == BS_OP;
+        int in_shutdown = atomic_load(&Ecat.mcu_shutdown)
+            || atomic_load(&Ecat.error);
+
+        // Compute outputs for every axis
+        int i, naxes = atomic_load(&Ecat.axis_count);
+        for (i=0; i<naxes; i++) {
+            struct ecat_axis *a = Ecat.axes[i];
+            int s = a->slave;
+            if (s >= nslaves)
+                continue;
+            int64_t prev_pos = a->step_pos;
+            if (!in_shutdown)
+                axis_advance(a, clock, past_ticks);
+            uint16_t sw = in[s].statusword;
+            int state = cia402_state(sw);
+            int want = atomic_load(&a->enable_req) && is_op && !in_shutdown;
+            if (!have_inputs) {
+                out[s].controlword = CW_DISABLE_VOLTAGE;
+                out[s].target_position = 0;
+                continue;
+            }
+            if (in_shutdown && a->enabled_rt) {
+                // Quick stop, then remove power once stopped
+                out[s].controlword = (state == CIA402_OPERATION_ENABLED
+                                      ? CW_QUICK_STOP : CW_DISABLE_VOLTAGE);
+                out[s].target_position = in[s].position_actual;
+                if (state != CIA402_OPERATION_ENABLED
+                    && state != CIA402_QUICK_STOP_ACTIVE)
+                    a->enabled_rt = 0;
+                continue;
+            }
+            if (a->enabled_rt && state == CIA402_OPERATION_ENABLED) {
+                // Normal cyclic synchronous position operation
+                out[s].target_position = (int32_t)(a->offset
+                                                   + axis_counts(a));
+                out[s].controlword = want ? CW_ENABLE_OPERATION : CW_SHUTDOWN;
+                if (!want)
+                    a->enabled_rt = 0;
+            } else {
+                if (a->enabled_rt) {
+                    // Drive dropped out of Operation enabled by itself
+                    ecat_set_error(EE_SERVO_FAULT, s, in[s].error_code
+                                   , NULL);
+                    a->enabled_rt = 0;
+                }
+                out[s].target_position = in[s].position_actual;
+                if (a->step_pos != prev_pos)
+                    ecat_set_error(EE_MOVE_DISABLED, s, 0, NULL);
+                if (want) {
+                    if (state == CIA402_OPERATION_ENABLED) {
+                        // Just enabled - no position jump allowed
+                        a->offset = (int64_t)in[s].position_actual
+                            - axis_counts(a);
+                        a->enabled_rt = 1;
+                        a->enable_cycles = 0;
+                        out[s].controlword = CW_ENABLE_OPERATION;
+                    } else {
+                        if (++a->enable_cycles > enable_timeout)
+                            ecat_set_error(EE_ENABLE_TIMEOUT, s
+                                           , in[s].error_code, NULL);
+                        out[s].controlword = cia402_next_controlword(
+                            sw, 1, cycle);
+                    }
+                } else {
+                    a->enable_cycles = 0;
+                    out[s].controlword = (state == CIA402_FAULT
+                                          ? CW_DISABLE_VOLTAGE
+                                          : cia402_next_controlword(sw, 0
+                                                                    , cycle));
+                    if (state == CIA402_SWITCH_ON_DISABLED
+                        || state == CIA402_NOT_READY)
+                        out[s].controlword = CW_DISABLE_VOLTAGE;
+                }
+            }
+            atomic_store(&a->target_position, out[s].target_position);
+        }
+        if (in_shutdown && !shutdown_done) {
+            int any = 0;
+            for (i=0; i<naxes; i++)
+                any |= Ecat.axes[i]->enabled_rt;
+            shutdown_done = !any;
+        }
+
+        // Exchange process data
+        int ret = Ecat.bus->exchange(out, in, nslaves);
+        if (ret) {
+            atomic_fetch_add(&Ecat.wkc_errors, 1);
+            if (++wkc_bad >= WKC_ERROR_LIMIT && is_op)
+                ecat_set_error(EE_BUS_LOST, 0, wkc_bad, NULL);
+        } else {
+            wkc_bad = 0;
+            have_inputs = 1;
+        }
+
+        // Publish feedback and check for drive faults
+        for (i=0; i<naxes; i++) {
+            struct ecat_axis *a = Ecat.axes[i];
+            int s = a->slave;
+            if (s >= nslaves)
+                continue;
+            atomic_store(&a->pos_pub, (int32_t)a->step_pos);
+            atomic_store(&a->statusword, in[s].statusword);
+            atomic_store(&a->error_code, in[s].error_code);
+            atomic_store(&a->position_actual, in[s].position_actual);
+            atomic_store(&a->following_error, in[s].following_error);
+            atomic_store(&a->digital_inputs, in[s].digital_inputs);
+            atomic_store(&a->is_enabled, a->enabled_rt);
+            int state = cia402_state(in[s].statusword);
+            if (a->enabled_rt && !in_shutdown
+                && (state == CIA402_FAULT
+                    || state == CIA402_FAULT_REACTION_ACTIVE))
+                ecat_set_error(EE_SERVO_FAULT, s, in[s].error_code, NULL);
+        }
+
+        // Keep the Linux cycle aligned with the drives' DC clock
+        int64_t dct = Ecat.bus->dc_time();
+        if (dct && !ret)
+            toff = dc_sync(dct, cycle_ns, cycle_ns / 2, &dc_integral);
+    }
+    return NULL;
+}
+
+/****************************************************************
+ * Management thread (bus bringup and supervision)
+ ****************************************************************/
+
+static int
+start_rt_thread(void)
+{
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (Ecat.priority > 0) {
+        struct sched_param sp = { .sched_priority = Ecat.priority };
+        pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+        pthread_attr_setschedparam(&attr, &sp);
+    }
+    if (Ecat.cpu >= 0) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(Ecat.cpu, &cs);
+        pthread_attr_setaffinity_np(&attr, sizeof(cs), &cs);
+    }
+    atomic_store(&Ecat.rt_running, 1);
+    int ret = pthread_create(&Ecat.rt_thread, &attr, ecat_rt_thread, NULL);
+    if (ret && Ecat.priority > 0) {
+        // Not permitted (not root?) - fall back to normal scheduling
+        pthread_attr_setinheritsched(&attr, PTHREAD_INHERIT_SCHED);
+        ret = pthread_create(&Ecat.rt_thread, &attr, ecat_rt_thread, NULL);
+    } else if (!ret && Ecat.priority > 0) {
+        atomic_store(&Ecat.rt_is_realtime, 1);
+    }
+    pthread_attr_destroy(&attr);
+    if (ret)
+        atomic_store(&Ecat.rt_running, 0);
+    pthread_setname_np(Ecat.rt_thread, "ecat-rt");
+    return ret;
+}
+
+static void *
+ecat_mgmt_thread(void *arg)
+{
+    char err[96];
+    err[0] = '\0';
+    int n = Ecat.bus->init(&Ecat.cfg, err, sizeof(err));
+    if (n <= 0) {
+        ecat_set_error(EE_BUS_INIT, 0, 0, err);
+        return NULL;
+    }
+    atomic_store(&Ecat.slave_count, n);
+    atomic_store(&Ecat.bus_state, BS_SAFEOP);
+    if (start_rt_thread()) {
+        ecat_set_error(EE_RT_SETUP, 0, 0, "pthread_create failed");
+        return NULL;
+    }
+    // Let the DC loop settle before requesting OP
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000 };
+    nanosleep(&ts, NULL);
+    if (Ecat.bus->go_op(err, sizeof(err))) {
+        ecat_set_error(EE_BUS_OP, 0, 0, err);
+        return NULL;
+    }
+    // Check that every configured axis has a drive
+    int i, naxes = atomic_load(&Ecat.axis_count);
+    for (i=0; i<naxes; i++) {
+        if (Ecat.axes[i]->slave >= n) {
+            ecat_set_error(EE_NO_SLAVE, Ecat.axes[i]->slave, n, NULL);
+            return NULL;
+        }
+    }
+    atomic_store(&Ecat.bus_state, BS_OP);
+    // Supervise
+    while (!atomic_load(&Ecat.error) && !atomic_load(&Ecat.mcu_shutdown)) {
+        ts.tv_nsec = 50000000;
+        nanosleep(&ts, NULL);
+        if (Ecat.bus->check_state(err, sizeof(err))) {
+            ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
+            break;
+        }
+    }
+    return NULL;
+}
+
+/****************************************************************
+ * Command thread interface
+ ****************************************************************/
+
+int
+ecat_master_is_configured(void)
+{
+    return Ecat.configured;
+}
+
+int
+ecat_register_axis(struct ecat_axis *a)
+{
+    int n = atomic_load(&Ecat.axis_count);
+    if (n >= ECAT_MAX_SLAVES)
+        return -1;
+    Ecat.axes[n] = a;
+    atomic_store(&Ecat.axis_count, n + 1);
+    return 0;
+}
+
+static uint_fast8_t
+ecat_poll_event(struct timer *t)
+{
+    if (atomic_load(&Ecat.error) && !atomic_load(&Ecat.error_reported))
+        sched_wake_task(&ecat_wake);
+    t->waketime += timer_from_us(10000);
+    return SF_RESCHEDULE;
+}
+
+static int
+start_thread_nosig(pthread_t *th, void *(*func)(void *), const char *name)
+{
+    // New threads must not receive the SIGALRM used by the command thread
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    int ret = pthread_create(th, NULL, func, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (!ret)
+        pthread_setname_np(*th, name);
+    return ret;
+}
+
+void
+command_config_ecat_master(uint32_t *args)
+{
+    if (Ecat.configured)
+        shutdown("ecat master already configured");
+    uint8_t len = args[0];
+    char *name = command_decode_ptr(args[1]);
+    if (len >= sizeof(Ecat.ifname))
+        shutdown("ecat interface name too long");
+    memcpy(Ecat.ifname, name, len);
+    Ecat.ifname[len] = '\0';
+    Ecat.cfg.ifname = Ecat.ifname;
+    Ecat.cfg.cycle_ns = args[2] * 1000;
+    if (Ecat.cfg.cycle_ns < 125000)
+        shutdown("ecat cycle time too small");
+    Ecat.cpu = (int8_t)args[3];
+    Ecat.priority = args[4];
+    Ecat.cfg.use_dc = args[5];
+    Ecat.cfg.sync0_shift_ns = (int32_t)args[6] * 1000;
+    if (strcmp(Ecat.ifname, "sim") == 0) {
+        Ecat.bus = &ecat_bus_sim;
+    } else {
+#if CONFIG_ETHERCAT_SOEM
+        Ecat.bus = &ecat_bus_soem;
+#else
+        shutdown("klipper_mcu built without SOEM - only interface=sim");
+#endif
+    }
+    Ecat.configured = 1;
+    Ecat.poll_timer.func = ecat_poll_event;
+    Ecat.poll_timer.waketime = timer_read_time() + timer_from_us(10000);
+    sched_add_timer(&Ecat.poll_timer);
+}
+DECL_COMMAND(command_config_ecat_master,
+             "config_ecat_master interface=%*s cycle_us=%u cpu=%c"
+             " priority=%c use_dc=%c sync0_shift_us=%i");
+
+// Bus bringup is started at the end of configuration so that all axes
+// are known.
+void
+command_ecat_master_start(uint32_t *args)
+{
+    if (!Ecat.configured)
+        shutdown("ecat master not configured");
+    if (atomic_load(&Ecat.bus_state) != BS_IDLE)
+        return;
+    atomic_store(&Ecat.bus_state, BS_STARTING);
+    if (start_thread_nosig(&Ecat.mgmt_thread, ecat_mgmt_thread, "ecat-mgmt"))
+        shutdown("ecat: unable to start thread");
+}
+DECL_COMMAND(command_ecat_master_start, "ecat_master_start");
+
+void
+command_ecat_master_query(uint32_t *args)
+{
+    sendf("ecat_master_status state=%c slaves=%c realtime=%c cycles=%u"
+          " max_latency_us=%u last_latency_us=%u wkc_errors=%u dc_error_ns=%i"
+          , atomic_load(&Ecat.bus_state), atomic_load(&Ecat.slave_count)
+          , atomic_load(&Ecat.rt_is_realtime), atomic_load(&Ecat.cycles)
+          , atomic_load(&Ecat.max_latency_ns) / 1000
+          , atomic_load(&Ecat.last_latency_ns) / 1000
+          , atomic_load(&Ecat.wkc_errors), atomic_load(&Ecat.dc_error_ns));
+}
+DECL_COMMAND_FLAGS(command_ecat_master_query, HF_IN_SHUTDOWN,
+                   "ecat_master_query");
+
+void
+command_ecat_master_reset_stats(uint32_t *args)
+{
+    atomic_store(&Ecat.max_latency_ns, 0);
+    atomic_store(&Ecat.wkc_errors, 0);
+}
+DECL_COMMAND_FLAGS(command_ecat_master_reset_stats, HF_IN_SHUTDOWN,
+                   "ecat_master_reset_stats");
+
+void
+command_ecat_sim_fault(uint32_t *args)
+{
+    if (Ecat.bus != &ecat_bus_sim)
+        shutdown("ecat_sim_fault only available with interface=sim");
+    ecat_sim_inject_fault(args[0], args[1]);
+}
+DECL_COMMAND(command_ecat_sim_fault, "ecat_sim_fault slave=%c error_code=%hu");
+
+void
+command_ecat_sim_inputs(uint32_t *args)
+{
+    if (Ecat.bus != &ecat_bus_sim)
+        shutdown("ecat_sim_inputs only available with interface=sim");
+    ecat_sim_set_inputs(args[0], args[1]);
+}
+DECL_COMMAND(command_ecat_sim_inputs, "ecat_sim_inputs slave=%c inputs=%u");
+
+// Report errors from the realtime/mgmt threads as a Klipper shutdown
+void
+ecat_task(void)
+{
+    if (!sched_check_wake(&ecat_wake) || sched_is_shutdown())
+        return;
+    int err = atomic_load(&Ecat.error);
+    if (!err || atomic_load(&Ecat.error_reported))
+        return;
+    atomic_store(&Ecat.error_reported, 1);
+    fprintf(stderr, "ecat error %d slave %d value 0x%x: %s\n", err
+            , Ecat.error_slave, Ecat.error_value, Ecat.error_msg);
+    // Keep the message within MESSAGE_MAX (full text is printed to stderr)
+    uint8_t len = strlen(Ecat.error_msg);
+    if (len > 40)
+        len = 40;
+    sendf("ecat_error code=%c slave=%c value=%u msg=%*s"
+          , err, Ecat.error_slave, Ecat.error_value, len, Ecat.error_msg);
+    switch (err) {
+    case EE_BUS_INIT: shutdown("ecat: EtherCAT bus init failed");
+    case EE_BUS_OP: shutdown("ecat: EtherCAT bus did not reach OP");
+    case EE_BUS_LOST: shutdown("ecat: EtherCAT frames lost");
+    case EE_SLAVE_STATE: shutdown("ecat: EtherCAT slave left OP");
+    case EE_NO_SLAVE: shutdown("ecat: configured servo not found on bus");
+    case EE_SERVO_FAULT: shutdown("ecat: servo fault");
+    case EE_ENABLE_TIMEOUT: shutdown("ecat: servo enable timeout");
+    case EE_MOVE_DISABLED: shutdown("ecat: move while servo disabled");
+    case EE_TOO_FAR_PAST: shutdown("ecat: stepper too far in past");
+    default: shutdown("ecat: internal error");
+    }
+}
+DECL_TASK(ecat_task);
+
+void
+ecat_shutdown(void)
+{
+    // The rt thread performs a quick stop of all enabled drives
+    atomic_store(&Ecat.mcu_shutdown, 1);
+}
+DECL_SHUTDOWN(ecat_shutdown);

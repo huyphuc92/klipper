@@ -13,6 +13,8 @@ class StepperEnablePin:
         self.mcu_enable = mcu_enable
         self.enable_count = enable_count
         self.is_dedicated = True
+        # Time the driver needs after enable before it accepts motion
+        self.enable_delay = 0.
     def set_enable(self, print_time):
         if not self.enable_count:
             self.mcu_enable.set_digital(print_time, 1)
@@ -87,7 +89,12 @@ class PrinterStepperEnable:
         gcode.register_mux_command('SET_STEPPER_ENABLE', "STEPPER", name,
                                    self.cmd_SET_STEPPER_ENABLE,
                                    desc=self.cmd_SET_STEPPER_ENABLE_help)
-        enable = setup_enable_pin(self.printer, config.get('enable_pin', None))
+        if hasattr(mcu_stepper, 'setup_enable_line'):
+            # Drive with its own enable mechanism (eg, EtherCAT servo)
+            enable = mcu_stepper.setup_enable_line()
+        else:
+            enable = setup_enable_pin(self.printer,
+                                      config.get('enable_pin', None))
         self.enable_lines[name] = EnableTracking(mcu_stepper, enable)
     def set_motors_enable(self, stepper_names, enable):
         toolhead = self.printer.lookup_object('toolhead')
@@ -95,6 +102,7 @@ class PrinterStepperEnable:
         toolhead.flush_step_generation()
         print_time = None
         did_change = False
+        enable_delay = 0.
         for stepper_name in stepper_names:
             el = self.enable_lines[stepper_name]
             if el.is_motor_enabled() == enable:
@@ -106,12 +114,16 @@ class PrinterStepperEnable:
                 print_time = toolhead.get_last_move_time()
             if enable:
                 el.motor_enable(print_time)
+                enable_delay = max(enable_delay, el.enable.enable_delay)
             else:
                 el.motor_disable(print_time)
             did_change = True
         # Dwell to ensure sufficient delay prior to a future auto enable
         if did_change and not enable:
             toolhead.dwell(DISABLE_STALL_TIME)
+        # Wait for drivers that need time to become ready (eg, servos)
+        if enable_delay:
+            toolhead.dwell(enable_delay)
         return did_change
     def motor_off(self):
         self.set_motors_enable(self.get_steppers(), False)

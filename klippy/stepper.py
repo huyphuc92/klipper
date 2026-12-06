@@ -114,6 +114,8 @@ class MCU_stepper:
             "config_stepper oid=%d step_pin=%s dir_pin=%s invert_step=%d"
             " step_pulse_ticks=%u" % (self._oid, self._step_pin, self._dir_pin,
                                       invert_step, step_pulse_ticks))
+        self._setup_step_commands()
+    def _setup_step_commands(self):
         self._mcu.add_config_cmd("reset_step_clock oid=%d clock=0"
                                  % (self._oid,), on_restart=True)
         step_cmd_tag = self._mcu.lookup_command(
@@ -126,6 +128,9 @@ class MCU_stepper:
             "stepper_get_position oid=%c",
             "stepper_position oid=%c pos=%i", oid=self._oid)
         max_error_ticks = self._mcu.seconds_to_clock(MAX_STEPCOMPRESS_ERROR)
+        # Command tags are 32bit values - stepcompress expects them signed
+        step_cmd_tag = (step_cmd_tag ^ 0x80000000) - 0x80000000
+        dir_cmd_tag = (dir_cmd_tag ^ 0x80000000) - 0x80000000
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.stepcompress_fill(self._stepqueue, self._oid, max_error_ticks,
                                   step_cmd_tag, dir_cmd_tag)
@@ -265,19 +270,24 @@ class MCU_stepper:
 # Helper code to build a stepper object from a config section
 def PrinterStepper(config, units_in_radians=False):
     printer = config.get_printer()
-    # Stepper definition
-    ppins = printer.lookup_object('pins')
-    step_pin = config.get('step_pin')
-    step_pin_params = ppins.lookup_pin(step_pin, can_invert=True)
-    dir_pin = config.get('dir_pin')
-    dir_pin_params = ppins.lookup_pin(dir_pin, can_invert=True)
-    rotation_dist, steps_per_rotation = parse_step_distance(
-        config, units_in_radians, True)
-    step_pulse_duration = config.getfloat('step_pulse_duration', None,
-                                          minval=0., maxval=.001)
-    mcu_stepper = MCU_stepper(config, step_pin_params, dir_pin_params,
-                              rotation_dist, steps_per_rotation,
-                              step_pulse_duration, units_in_radians)
+    if config.get('ethercat_servo', None) is not None:
+        # Servo drive on an EtherCAT bus (see klippy/extras/ethercat.py)
+        ethercat = printer.load_object(config, 'ethercat')
+        mcu_stepper = ethercat.setup_servo_stepper(config, units_in_radians)
+    else:
+        # Stepper definition
+        ppins = printer.lookup_object('pins')
+        step_pin = config.get('step_pin')
+        step_pin_params = ppins.lookup_pin(step_pin, can_invert=True)
+        dir_pin = config.get('dir_pin')
+        dir_pin_params = ppins.lookup_pin(dir_pin, can_invert=True)
+        rotation_dist, steps_per_rotation = parse_step_distance(
+            config, units_in_radians, True)
+        step_pulse_duration = config.getfloat('step_pulse_duration', None,
+                                              minval=0., maxval=.001)
+        mcu_stepper = MCU_stepper(config, step_pin_params, dir_pin_params,
+                                  rotation_dist, steps_per_rotation,
+                                  step_pulse_duration, units_in_radians)
     # Register with helper modules
     for mname in ['stepper_enable', 'force_move', 'motion_report']:
         m = printer.load_object(config, mname)
