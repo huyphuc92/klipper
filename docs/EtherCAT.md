@@ -162,6 +162,9 @@ interface: eth0          # hoặc "sim"
 #enable_delay: 0.300     # thời gian chờ servo bật (gồm nhả phanh)
 #auto_enable_on_home: True
 #startup_timeout: 15
+#sim_slaves: 0           # số servo giả lập nối thêm sau các servo thật
+#log_dir:                # thư mục ghi log CSV tự động mỗi lần in
+#log_interval: 0.1       # chu kỳ ghi log (giây)
 
 [stepper_x]
 ethercat_servo: 1        # vị trí slave trên bus, 1 = servo đầu tiên
@@ -180,6 +183,9 @@ Lệnh G-code:
   lỗi, vị trí, sai lệch bám, ngõ vào số 60FDh).
 * `ETHERCAT_ENABLE [STEPPER=stepper_x]`: bật servo và chờ sẵn sàng.
 * `ETHERCAT_RESET_STATS`: xoá thống kê độ trễ.
+* `ETHERCAT_LOG [FILE=...]` / `ETHERCAT_LOG STOP=1`: ghi log CSV bằng tay
+  (khi có `log_dir` thì mỗi lần in tự ghi một file).
+* `ETHERCAT_SIM_FAULT SLAVE=n CODE=0x7500`: giả lập lỗi ở servo giả lập.
 * `M84`/`SET_STEPPER_ENABLE` hoạt động như với stepper.
 
 Servo được tự bật trước khi homing (`auto_enable_on_home`). Lệnh
@@ -207,6 +213,46 @@ Trạng thái có trong `printer.ethercat` (Mainsail/Fluidd/macro):
 6. `sudo systemctl stop klipper-ecat-mcu` khi servo đang bật: servo tắt
    êm, lần khởi động sau không có lỗi 83.
 
+## Chạy thử in với 1 servo (chạy khô)
+
+Mục đích: in G-code thật từ slicer qua Klipper, để thử gần như toàn bộ
+phần mềm khi mới có 1 servo. File mẫu: `config/sample-ethercat-dryrun.cfg`.
+
+* Trục X là servo thật (slave 1). Y, Z và extruder là servo giả lập trong
+  chính tiến trình klipper_mcu "ecat" (`sim_slaves: 3` → slave 2, 3, 4).
+  Servo giả lập đi qua đúng đường dữ liệu như servo thật (hàng đợi bước,
+  CiA 402, chu kỳ 1 ms, sai lệch bám), chỉ thiếu phần khung EtherCAT.
+* `[ethercat_sim]` giả lập heater, thermistor và quạt: chân
+  `ecatsim:<tên>` và `sensor_type: ethercat_sim`. Nhiệt độ theo mô hình
+  nhiệt đơn giản (`sim_power`, `sim_heat_capacity`, `sim_heat_loss`) nên
+  `M109`/`M190`, PID và verify_heater chạy như thật (hotend lên 210 °C
+  khoảng 1 phút).
+* Không có công tắc home: `G28` (homing_override) bật servo rồi đặt vị trí
+  X=150 Y=150 Z=0. `[ethercat_sim]` phải đứng trước `[heater_bed]` và
+  `[fan]` trong file.
+* Không dùng STM32. Muốn dùng driver step trên STM32 cho Y hoặc Z (có thể
+  chưa gắn động cơ), thêm `[mcu stm32]` và chép section stepper cũ vào.
+* Mỗi lần in ghi một file `ecat_<ngày giờ>_<tên file>.csv` trong
+  `log_dir`: sai lệch bám hiện tại và lớn nhất trong mỗi 0,1 s, mô-men,
+  độ trễ bus, số khung mất. In xong, màn hình console báo sai lệch bám
+  lớn nhất của từng trục.
+
+Các bước trên Fly C5:
+
+1. Lưu lại `printer.cfg` cũ (`cp printer.cfg printer.cfg.bak`), chép
+   `config/sample-ethercat-dryrun.cfg` thành `printer.cfg`. Sửa
+   `rotation_distance` của X theo cơ khí thật nếu cần.
+2. Tháo tải khỏi trục motor X (motor quay tự do), khởi động lại Klipper.
+3. `G28`, rồi `JOG_X KHOANG=50 LAN=3 TOC_DO=100` để chạy thử servo X.
+4. Slice một khối 20 mm (máy 300×300, đầu phun 0,4, PLA), tải file lên
+   Fluidd/Mainsail và bấm in. Theo dõi `ETHERCAT_STATUS` và file CSV.
+5. Xong thì chép lại `printer.cfg.bak`.
+
+Jog trên màn hình Fly C5 (KlipperScreen): bấm **Home** (Home All) trước,
+sau đó màn **Move** jog được X (servo thật), Y và Z (giả lập) như máy in
+thường. Các macro `SERVO_ON`, `SERVO_OFF`, `SERVO_STATUS`, `JOG_X` hiện ở
+màn **Macros**. `SERVO_OFF` (M84) tắt servo; muốn jog lại thì `G28` lại.
+
 ## Vì sao không dùng "chân ảo"
 
 Có thể khai báo chân ảo (`step_pin: ecat:ecat0_step`) để không phải sửa
@@ -221,5 +267,5 @@ phanh) cho klippy. Cách hiện tại chỉ sửa vài dòng ở host và
 * Chưa có endstop ảo từ ngõ vào servo (60FDh) và chưa bù độ trễ cố định
   giữa servo và stepper trên STM32 (giai đoạn 3).
 * Một MCU "ecat" chỉ chứa servo EtherCAT (không có step/dir stepper).
-* Khi `FIRMWARE_RESTART`, `klipper_mcu` khởi động lại ngay; servo dừng nhờ
-  watchdog SyncManager của nó.
+* Chế độ nửa thật nửa giả lập (`sim_slaves` với `interface: eth0`) mới
+  chạy thử ở chế độ giả lập hoàn toàn, chưa chạy với servo thật.

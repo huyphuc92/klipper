@@ -51,6 +51,8 @@ struct ecat_axis {
     atomic_uint statusword, error_code, digital_inputs;
     atomic_int position_actual, following_error, target_position, torque;
     atomic_int is_enabled;
+    // Peak |following error| and |torque| while enabled (reset on query)
+    atomic_uint ferr_peak, torque_peak;
 };
 
 // ecat_master.c

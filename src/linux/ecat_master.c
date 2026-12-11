@@ -55,7 +55,8 @@ static struct {
     // Configuration (written once by command thread before threads start)
     char ifname[64];
     struct ecat_bus_config cfg;
-    const struct ecat_bus_ops *bus;
+    const struct ecat_bus_ops *bus, *real;
+    int real_count, sim_count;
     int cpu, priority;
     int configured;
     int64_t host_timeout_ns;
@@ -368,6 +369,16 @@ ecat_rt_thread(void *arg)
             atomic_store(&a->torque, in[s].torque_actual);
             atomic_store(&a->digital_inputs, in[s].digital_inputs);
             atomic_store(&a->is_enabled, a->enabled_rt);
+            if (a->enabled_rt) {
+                int32_t fe = in[s].following_error;
+                uint32_t afe = fe < 0 ? -(uint32_t)fe : (uint32_t)fe;
+                if (afe > atomic_load(&a->ferr_peak))
+                    atomic_store(&a->ferr_peak, afe);
+                int tq = in[s].torque_actual;
+                uint32_t atq = tq < 0 ? -tq : tq;
+                if (atq > atomic_load(&a->torque_peak))
+                    atomic_store(&a->torque_peak, atq);
+            }
             int state = cia402_state(in[s].statusword);
             if (a->enabled_rt && !in_shutdown
                 && (state == CIA402_FAULT
@@ -468,6 +479,81 @@ ecat_mgmt_thread(void *arg)
     }
     return NULL;
 }
+
+/****************************************************************
+ * Bus composed of real drives (SOEM) followed by simulated drives
+ ****************************************************************/
+
+// Slaves 0..real_count-1 are the drives found on the network, slaves
+// real_count.. are simulated.  This allows testing a full machine with
+// a single real servo (option "sim_slaves" of [ethercat]).
+
+static int
+hybrid_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
+{
+    int n = 0;
+    if (Ecat.real) {
+        n = Ecat.real->init(cfg, errbuf, errlen);
+        if (n <= 0)
+            return n;
+    }
+    if (n + Ecat.sim_count > ECAT_MAX_SLAVES) {
+        snprintf(errbuf, errlen, "too many slaves (%d real + %d simulated)"
+                 , n, Ecat.sim_count);
+        if (Ecat.real)
+            Ecat.real->close();
+        return -1;
+    }
+    Ecat.real_count = n;
+    if (Ecat.sim_count)
+        ecat_bus_sim.init(cfg, errbuf, errlen);
+    return n + Ecat.sim_count;
+}
+
+static int
+hybrid_go_op(char *errbuf, int errlen)
+{
+    return Ecat.real ? Ecat.real->go_op(errbuf, errlen) : 0;
+}
+
+static int
+hybrid_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in
+                , int count)
+{
+    int n = Ecat.real_count, ret = 0;
+    if (Ecat.real)
+        ret = Ecat.real->exchange(out, in, n);
+    if (count > n)
+        ecat_bus_sim.exchange(out + n, in + n, count - n);
+    return ret;
+}
+
+static int64_t
+hybrid_dc_time(void)
+{
+    return Ecat.real ? Ecat.real->dc_time() : 0;
+}
+
+static int
+hybrid_check_state(char *errbuf, int errlen)
+{
+    return Ecat.real ? Ecat.real->check_state(errbuf, errlen) : 0;
+}
+
+static void
+hybrid_close(void)
+{
+    if (Ecat.real)
+        Ecat.real->close();
+}
+
+static const struct ecat_bus_ops hybrid_bus = {
+    .name = "hybrid",
+    .init = hybrid_init, .go_op = hybrid_go_op, .exchange = hybrid_exchange,
+    .dc_time = hybrid_dc_time, .check_state = hybrid_check_state,
+    .close = hybrid_close,
+};
+
 
 /****************************************************************
  * Command thread interface
@@ -573,15 +659,21 @@ command_config_ecat_master(uint32_t *args)
     Ecat.cfg.use_dc = args[5];
     Ecat.cfg.sync0_shift_ns = (int32_t)args[6] * 1000;
     Ecat.host_timeout_ns = (int64_t)args[7] * 1000000;
+    Ecat.sim_count = args[8];
     if (strcmp(Ecat.ifname, "sim") == 0) {
-        Ecat.bus = &ecat_bus_sim;
+        Ecat.real = NULL;
+        if (!Ecat.sim_count)
+            Ecat.sim_count = ECAT_MAX_SLAVES;
     } else {
 #if CONFIG_ETHERCAT_SOEM
-        Ecat.bus = &ecat_bus_soem;
+        Ecat.real = &ecat_bus_soem;
 #else
         shutdown("klipper_mcu built without SOEM - only interface=sim");
 #endif
     }
+    if (Ecat.sim_count > ECAT_MAX_SLAVES)
+        shutdown("ecat: too many simulated slaves");
+    Ecat.bus = &hybrid_bus;
     Ecat.configured = 1;
     // Stop the drives cleanly on "systemctl stop" (SIGTERM)
     struct sigaction act = { .sa_handler = ecat_sigterm };
@@ -592,7 +684,8 @@ command_config_ecat_master(uint32_t *args)
 }
 DECL_COMMAND(command_config_ecat_master,
              "config_ecat_master interface=%*s cycle_us=%u cpu=%c"
-             " priority=%c use_dc=%c sync0_shift_us=%i host_timeout_ms=%u");
+             " priority=%c use_dc=%c sync0_shift_us=%i host_timeout_ms=%u"
+             " sim_slaves=%c");
 
 // Bus bringup is started at the end of configuration so that all axes
 // are known.
@@ -640,18 +733,20 @@ DECL_COMMAND_FLAGS(command_ecat_master_reset_stats, HF_IN_SHUTDOWN,
 void
 command_ecat_sim_fault(uint32_t *args)
 {
-    if (Ecat.bus != &ecat_bus_sim)
-        shutdown("ecat_sim_fault only available with interface=sim");
-    ecat_sim_inject_fault(args[0], args[1]);
+    int s = (int)args[0] - Ecat.real_count;
+    if (!Ecat.sim_count || s < 0)
+        shutdown("ecat_sim_fault: slave is not simulated");
+    ecat_sim_inject_fault(s, args[1]);
 }
 DECL_COMMAND(command_ecat_sim_fault, "ecat_sim_fault slave=%c error_code=%hu");
 
 void
 command_ecat_sim_inputs(uint32_t *args)
 {
-    if (Ecat.bus != &ecat_bus_sim)
-        shutdown("ecat_sim_inputs only available with interface=sim");
-    ecat_sim_set_inputs(args[0], args[1]);
+    int s = (int)args[0] - Ecat.real_count;
+    if (!Ecat.sim_count || s < 0)
+        shutdown("ecat_sim_inputs: slave is not simulated");
+    ecat_sim_set_inputs(s, args[1]);
 }
 DECL_COMMAND(command_ecat_sim_inputs, "ecat_sim_inputs slave=%c inputs=%u");
 

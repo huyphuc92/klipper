@@ -6,7 +6,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # Some boards (eg, Mellow Fly C5 with FlyOS) ship their own klippy that is
-# not a git checkout.  This script copies klippy/extras/ethercat.py into
+# not a git checkout.  This script copies klippy/extras/ethercat*.py into
 # that tree and applies the two small edits it needs to stepper.py and
 # extras/stepper_enable.py.  Original files are kept as *.orig-ethercat.
 #
@@ -114,16 +114,19 @@ def patch_file(path, edits, dry_run):
     print("  %s: %s" % (path, "ok (dry run)" if dry_run else "patched"))
     return True
 
+EXTRA_FILES = ['ethercat.py', 'ethercat_sim.py']
+
 def revert(klippy):
     for rel in ['stepper.py', 'extras/stepper_enable.py']:
         path = os.path.join(klippy, rel)
         if os.path.exists(path + BACKUP):
             shutil.move(path + BACKUP, path)
             print("  restored %s" % (path,))
-    path = os.path.join(klippy, 'extras', 'ethercat.py')
-    if os.path.exists(path):
-        os.remove(path)
-        print("  removed %s" % (path,))
+    for name in EXTRA_FILES:
+        path = os.path.join(klippy, 'extras', name)
+        if os.path.exists(path):
+            os.remove(path)
+            print("  removed %s" % (path,))
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -150,9 +153,10 @@ def main():
     patch_file(os.path.join(klippy, 'stepper.py'), STEPPER_EDITS, False)
     patch_file(os.path.join(klippy, 'extras', 'stepper_enable.py'),
                ENABLE_EDITS, False)
-    dst = os.path.join(klippy, 'extras', 'ethercat.py')
-    shutil.copy2(os.path.join(SRC_DIR, 'extras', 'ethercat.py'), dst)
-    print("  installed %s" % (dst,))
+    for name in EXTRA_FILES:
+        dst = os.path.join(klippy, 'extras', name)
+        shutil.copy2(os.path.join(SRC_DIR, 'extras', name), dst)
+        print("  installed %s" % (dst,))
     print("Done - restart klipper (sudo systemctl restart klipper)")
 
 if __name__ == '__main__':
