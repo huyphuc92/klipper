@@ -4,14 +4,22 @@
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 //
-// Every slave on the bus is treated as a CiA 402 servo drive.  The PDO
-// mapping is written explicitly (variable mapping objects 1600h/1A00h)
-// so that the layout of struct ecat_pdo_out/ecat_pdo_in is known:
-//   RxPDO 1600h: 6040h Controlword, 607Ah Target position
-//   TxPDO 1A00h: 603Fh Error code, 6041h Statusword,
-//                6064h Position actual, 60F4h Following error,
-//                60FDh Digital inputs
-// Mode of operation 6060h is set to 8 (Cyclic Synchronous Position).
+// Every slave on the bus is treated as a CiA 402 servo drive using the
+// drive's default fixed PDO assignment.  Verified on an Omron
+// R88D-1SN04H-ECT (1C12h = 1701h, 1C13h = 1B01h):
+//   RxPDO 1701h (12 bytes): 6040h Controlword, 607Ah Target position,
+//                           60B8h Touch probe function, 60FEh:01 Outputs
+//   TxPDO 1B01h (28 bytes): 603Fh Error code, 6041h Statusword,
+//                           6064h Position actual, 6077h Torque actual,
+//                           60F4h Following error, 60B9h Touch probe
+//                           status, 60BAh/60BCh Touch probe positions,
+//                           60FDh Digital inputs
+// Lessons from the phase 1 tests (scripts in phase1/ecmove.c):
+//  - SOEM v2 needs ecx_readstate() after reaching PRE-OP, otherwise the
+//    first SDO transfer fails.
+//  - 6060h (Modes of operation) = 8 must be written in PRE-OP.
+//  - A drive left in fault (eg, error 83 after frames stopped while it
+//    was enabled) is cleared with a 6040h = 0x80 pulse.
 
 #include <stdio.h> // snprintf
 #include <string.h> // memcpy
@@ -19,19 +27,12 @@
 #include "ecat_bus.h"
 
 #define CSP_MODE 8
+#define OUT_BYTES 12
+#define IN_BYTES 28
 
-struct __attribute__((packed)) wire_out {
-    uint16_t controlword;
-    int32_t target_position;
-};
-
-struct __attribute__((packed)) wire_in {
-    uint16_t error_code;
-    uint16_t statusword;
-    int32_t position_actual;
-    int32_t following_error;
-    uint32_t digital_inputs;
-};
+// Byte offsets inside the default PDOs
+enum { O_CW = 0, O_TPOS = 2 };
+enum { I_ERR = 0, I_SW = 2, I_POS = 4, I_TRQ = 8, I_FERR = 10, I_DI = 24 };
 
 static struct {
     ecx_contextt ctx;
@@ -39,64 +40,119 @@ static struct {
     struct ecat_bus_config cfg;
     int expected_wkc;
     int slave_count;
-    char po2so_err[128];
 } Soem;
 
+static uint16_t
+g16(const uint8_t *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static uint32_t
+g32(const uint8_t *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void
+p16(uint8_t *p, uint16_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+}
+
+static void
+p32(uint8_t *p, uint32_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+    p[2] = v >> 16;
+    p[3] = v >> 24;
+}
+
 static int
-sdo_w8(uint16_t slave, uint16_t index, uint8_t sub, uint8_t val)
+sdo_read16(uint16_t slave, uint16_t index, uint8_t sub, uint16_t *val)
+{
+    int len = sizeof(*val);
+    return ecx_SDOread(&Soem.ctx, slave, index, sub, FALSE, &len, val
+                       , EC_TIMEOUTRXM);
+}
+
+static int
+sdo_write16(uint16_t slave, uint16_t index, uint8_t sub, uint16_t val)
 {
     return ecx_SDOwrite(&Soem.ctx, slave, index, sub, FALSE, sizeof(val)
                         , &val, EC_TIMEOUTRXM);
 }
 
-static int
-sdo_w16(uint16_t slave, uint16_t index, uint8_t sub, uint16_t val)
+static void
+clear_errors(void)
 {
-    return ecx_SDOwrite(&Soem.ctx, slave, index, sub, FALSE, sizeof(val)
-                        , &val, EC_TIMEOUTRXM);
-}
-
-static int
-sdo_w32(uint16_t slave, uint16_t index, uint8_t sub, uint32_t val)
-{
-    return ecx_SDOwrite(&Soem.ctx, slave, index, sub, FALSE, sizeof(val)
-                        , &val, EC_TIMEOUTRXM);
+    while (Soem.ctx.ecaterror)
+        ecx_elist2string(&Soem.ctx);
 }
 
 // Called by SOEM for each slave during PRE-OP -> SAFE-OP
 static int
 servo_po2so(ecx_contextt *ctx, uint16_t slave)
 {
-    static const uint32_t rx_map[] = { 0x60400010, 0x607A0020 };
-    static const uint32_t tx_map[] = {
-        0x603F0010, 0x60410010, 0x60640020, 0x60F40020, 0x60FD0020
-    };
-    int ok = 1;
-    unsigned i;
-    ok &= sdo_w8(slave, 0x6060, 0, CSP_MODE) > 0;
-    // RxPDO
-    ok &= sdo_w8(slave, 0x1C12, 0, 0) > 0;
-    ok &= sdo_w8(slave, 0x1600, 0, 0) > 0;
-    for (i=0; i<sizeof(rx_map)/sizeof(rx_map[0]); i++)
-        ok &= sdo_w32(slave, 0x1600, i+1, rx_map[i]) > 0;
-    ok &= sdo_w8(slave, 0x1600, 0, i) > 0;
-    ok &= sdo_w16(slave, 0x1C12, 1, 0x1600) > 0;
-    ok &= sdo_w8(slave, 0x1C12, 0, 1) > 0;
-    // TxPDO
-    ok &= sdo_w8(slave, 0x1C13, 0, 0) > 0;
-    ok &= sdo_w8(slave, 0x1A00, 0, 0) > 0;
-    for (i=0; i<sizeof(tx_map)/sizeof(tx_map[0]); i++)
-        ok &= sdo_w32(slave, 0x1A00, i+1, tx_map[i]) > 0;
-    ok &= sdo_w8(slave, 0x1A00, 0, i) > 0;
-    ok &= sdo_w16(slave, 0x1C13, 1, 0x1A00) > 0;
-    ok &= sdo_w8(slave, 0x1C13, 0, 1) > 0;
-    if (!ok && !Soem.po2so_err[0])
-        snprintf(Soem.po2so_err, sizeof(Soem.po2so_err)
-                 , "SDO PDO/CSP setup failed on slave %d", slave);
     if (Soem.cfg.use_dc && ctx->slavelist[slave].hasdc)
         ecx_dcsync0(ctx, slave, TRUE, Soem.cfg.cycle_ns
                     , Soem.cfg.sync0_shift_ns);
     return 0;
+}
+
+// PRE-OP setup of one drive: SDO probe, fault reset, CSP mode
+static int
+servo_preop(uint16_t slave, char *errbuf, int errlen)
+{
+    ec_slavet *s = &Soem.ctx.slavelist[slave];
+    if (!s->CoEdetails) {
+        snprintf(errbuf, errlen, "slave %d (%s) has no CoE", slave, s->name);
+        return -1;
+    }
+    // First SDO after PRE-OP may fail - retry a harmless read
+    uint16_t sw = 0;
+    int i, ok = 0;
+    for (i=0; i<5 && !ok; i++) {
+        ok = sdo_read16(slave, 0x6041, 0, &sw) > 0;
+        if (!ok)
+            osal_usleep(200000);
+    }
+    clear_errors();
+    if (!ok) {
+        snprintf(errbuf, errlen, "slave %d: SDO access failed", slave);
+        return -1;
+    }
+    if (sw & 0x08) {
+        // Latched fault (eg, error 83 from an earlier abrupt stop)
+        sdo_write16(slave, 0x6040, 0, 0x80);
+        osal_usleep(100000);
+        sdo_write16(slave, 0x6040, 0, 0x00);
+        osal_usleep(200000);
+        clear_errors();
+    }
+    int8_t mode = CSP_MODE, rmode = 0;
+    int len = sizeof(rmode);
+    ok = ecx_SDOwrite(&Soem.ctx, slave, 0x6060, 0, FALSE, sizeof(mode), &mode
+                      , EC_TIMEOUTRXM) > 0;
+    ok = ok && ecx_SDOread(&Soem.ctx, slave, 0x6060, 0, FALSE, &len, &rmode
+                           , EC_TIMEOUTRXM) > 0 && rmode == CSP_MODE;
+    clear_errors();
+    if (!ok) {
+        snprintf(errbuf, errlen, "slave %d: unable to set 6060h=8 (CSP)"
+                 , slave);
+        return -1;
+    }
+    s->PO2SOconfig = servo_po2so;
+    return 0;
+}
+
+static int
+soem_fail(char *errbuf, int errlen)
+{
+    ecx_close(&Soem.ctx);
+    return -1;
 }
 
 static int
@@ -113,45 +169,31 @@ soem_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
     if (ecx_config_init(ctx) <= 0 || ctx->slavecount <= 0) {
         snprintf(errbuf, errlen, "no EtherCAT slaves found on %s"
                  , cfg->ifname);
-        ecx_close(ctx);
-        return -1;
+        return soem_fail(errbuf, errlen);
     }
     if (ctx->slavecount > ECAT_MAX_SLAVES) {
         snprintf(errbuf, errlen, "too many slaves (%d > %d)"
                  , ctx->slavecount, ECAT_MAX_SLAVES);
-        ecx_close(ctx);
-        return -1;
+        return soem_fail(errbuf, errlen);
     }
+    ecx_statecheck(ctx, 0, EC_STATE_PRE_OP, EC_TIMEOUTSTATE);
+    ecx_readstate(ctx);
     int i;
-    for (i=1; i<=ctx->slavecount; i++) {
-        ec_slavet *s = &ctx->slavelist[i];
-        if (!s->CoEdetails) {
-            snprintf(errbuf, errlen, "slave %d (%s) has no CoE - only CiA402"
-                     " drives are supported", i, s->name);
-            ecx_close(ctx);
-            return -1;
-        }
-        s->PO2SOconfig = servo_po2so;
-    }
+    for (i=1; i<=ctx->slavecount; i++)
+        if (servo_preop(i, errbuf, errlen))
+            return soem_fail(errbuf, errlen);
     if (cfg->use_dc)
         ecx_configdc(ctx);
     ecx_config_map_group(ctx, Soem.iomap, 0);
-    if (Soem.po2so_err[0]) {
-        snprintf(errbuf, errlen, "%s", Soem.po2so_err);
-        ecx_close(ctx);
-        return -1;
-    }
     for (i=1; i<=ctx->slavecount; i++) {
         ec_slavet *s = &ctx->slavelist[i];
-        if (s->Obytes != sizeof(struct wire_out)
-            || s->Ibytes != sizeof(struct wire_in)) {
+        if (s->Obytes != OUT_BYTES || s->Ibytes != IN_BYTES) {
             snprintf(errbuf, errlen, "slave %d unexpected PDO size out=%d"
-                     " in=%d (want %d/%d)", i, (int)s->Obytes, (int)s->Ibytes
-                     , (int)sizeof(struct wire_out)
-                     , (int)sizeof(struct wire_in));
-            ecx_close(ctx);
-            return -1;
+                     " in=%d (want %d/%d, 1C12h=1701h 1C13h=1B01h)", i
+                     , (int)s->Obytes, (int)s->Ibytes, OUT_BYTES, IN_BYTES);
+            return soem_fail(errbuf, errlen);
         }
+        memset(s->outputs, 0, OUT_BYTES);
     }
     ec_groupt *group = &ctx->grouplist[0];
     Soem.expected_wkc = group->outputsWKC * 2 + group->inputsWKC;
@@ -167,8 +209,7 @@ soem_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
                 break;
             }
         }
-        ecx_close(ctx);
-        return -1;
+        return soem_fail(errbuf, errlen);
     }
     Soem.slave_count = ctx->slavecount;
     return ctx->slavecount;
@@ -181,7 +222,7 @@ soem_go_op(char *errbuf, int errlen)
     ctx->slavelist[0].state = EC_STATE_OPERATIONAL;
     ecx_writestate(ctx, 0);
     int tries;
-    for (tries=0; tries<20; tries++) {
+    for (tries=0; tries<50; tries++) {
         ecx_statecheck(ctx, 0, EC_STATE_OPERATIONAL, 100000);
         if (ctx->slavelist[0].state == EC_STATE_OPERATIONAL)
             return 0;
@@ -208,30 +249,28 @@ soem_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in
     ecx_contextt *ctx = &Soem.ctx;
     int i;
     for (i=0; i<count && i<Soem.slave_count; i++) {
-        struct wire_out w = {
-            .controlword = out[i].controlword,
-            .target_position = out[i].target_position,
-        };
-        memcpy(ctx->slavelist[i+1].outputs, &w, sizeof(w));
+        uint8_t *o = ctx->slavelist[i+1].outputs;
+        p16(o + O_CW, out[i].controlword);
+        p32(o + O_TPOS, out[i].target_position);
     }
     ecx_send_processdata(ctx);
     int wkc = ecx_receive_processdata(ctx, EC_TIMEOUTRET);
     for (i=0; i<count && i<Soem.slave_count; i++) {
-        struct wire_in w;
-        memcpy(&w, ctx->slavelist[i+1].inputs, sizeof(w));
-        in[i].error_code = w.error_code;
-        in[i].statusword = w.statusword;
-        in[i].position_actual = w.position_actual;
-        in[i].following_error = w.following_error;
-        in[i].digital_inputs = w.digital_inputs;
+        const uint8_t *p = ctx->slavelist[i+1].inputs;
+        in[i].error_code = g16(p + I_ERR);
+        in[i].statusword = g16(p + I_SW);
+        in[i].position_actual = g32(p + I_POS);
+        in[i].torque_actual = g16(p + I_TRQ);
+        in[i].following_error = g32(p + I_FERR);
+        in[i].digital_inputs = g32(p + I_DI);
     }
-    return wkc == Soem.expected_wkc ? 0 : -1;
+    return wkc >= Soem.expected_wkc ? 0 : -1;
 }
 
 static int64_t
 soem_dc_time(void)
 {
-    if (!Soem.cfg.use_dc || !Soem.ctx.slavelist[0].hasdc)
+    if (!Soem.cfg.use_dc || !Soem.ctx.slavelist[1].hasdc)
         return 0;
     return Soem.ctx.DCtime;
 }
@@ -260,6 +299,11 @@ soem_close(void)
     ecx_contextt *ctx = &Soem.ctx;
     ctx->slavelist[0].state = EC_STATE_INIT;
     ecx_writestate(ctx, 0);
+    ecx_statecheck(ctx, 0, EC_STATE_INIT, EC_TIMEOUTSTATE);
+    int i;
+    for (i=1; i<=ctx->slavecount; i++)
+        if (Soem.cfg.use_dc && ctx->slavelist[i].hasdc)
+            ecx_dcsync0(ctx, i, FALSE, 0, 0);
     ecx_close(ctx);
 }
 

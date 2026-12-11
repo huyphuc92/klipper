@@ -44,18 +44,19 @@ struct ecat_axis {
     uint8_t dir, active;
     int64_t step_pos, offset;
     int enabled_rt;
-    uint32_t enable_cycles;
+    uint32_t enable_cycles, disable_cycles;
 
     // Values published by the realtime thread
     atomic_int pos_pub;
     atomic_uint statusword, error_code, digital_inputs;
-    atomic_int position_actual, following_error, target_position;
+    atomic_int position_actual, following_error, target_position, torque;
     atomic_int is_enabled;
 };
 
 // ecat_master.c
 int ecat_register_axis(struct ecat_axis *a);
 int ecat_master_is_configured(void);
+void ecat_prepare_exit(void);
 
 // timer.c
 uint32_t linux_timespec_to_clock(const struct timespec *ts);

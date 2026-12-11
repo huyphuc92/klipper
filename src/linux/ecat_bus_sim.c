@@ -166,6 +166,7 @@ sim_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in, int count)
         in[i].error_code = s->error_code;
         in[i].position_actual = s->actual;
         in[i].following_error = s->last_target - s->actual;
+        in[i].torque_actual = s->statusword == SW_OE ? 25 : 0;
         in[i].digital_inputs = s->inputs;
     }
     return 0;

@@ -72,6 +72,7 @@ rt_thread(void *arg)
     int s = T.slave, have_in = 0;
     int32_t origin = 0;
     uint64_t move_cycle = 0;
+    int disable_cycles = 0;
     struct timespec wake, now;
     clock_gettime(CLOCK_MONOTONIC, &wake);
     wake.tv_nsec = (wake.tv_nsec / 1000000 + 1) * 1000000;
@@ -131,11 +132,16 @@ rt_thread(void *arg)
                         in[s].statusword, 1, T.cycles);
                 }
             } else {
+                // Verified stop: 0x07 (disable operation) for 50 cycles,
+                // then 0x00 (disable voltage)
                 T.enabled = 0;
-                out[s].controlword = (state == CIA402_OPERATION_ENABLED
-                                      || state == CIA402_SWITCHED_ON
-                                      ? CW_SHUTDOWN : CW_DISABLE_VOLTAGE);
+                out[s].controlword = ((state == CIA402_OPERATION_ENABLED
+                                       || state == CIA402_SWITCHED_ON)
+                                      && disable_cycles++ < 50
+                                      ? CW_SWITCH_ON : CW_DISABLE_VOLTAGE);
             }
+            if (want)
+                disable_cycles = 0;
         }
 
         int ret = T.bus->exchange(out, in, T.nslaves);
@@ -159,14 +165,9 @@ rt_thread(void *arg)
                         , in[s].statusword);
         }
         int64_t dct = T.bus->dc_time();
-        if (dct && !ret) {
-            int64_t delta = (dct - cycle_ns / 2) % cycle_ns;
-            if (delta > cycle_ns / 2)
-                delta -= cycle_ns;
-            T.dc_err = -delta;
-            integral += -delta;
-            toff = (int64_t)(-delta * 0.01 + integral * 0.00002);
-        }
+        if (dct && !ret)
+            toff = ecat_dc_sync(dct, cycle_ns, ECAT_DC_SYNC_OFFSET_NS
+                                , &integral, &T.dc_err);
     }
     return NULL;
 }
@@ -343,7 +344,7 @@ main(int argc, char **argv)
     }
     atomic_store(&T.moving, 0);
     atomic_store(&T.want_enable, 0);
-    sleep_s(.2);
+    sleep_s(.4);
     atomic_store(&T.run, 0);
     pthread_join(th, NULL);
     T.bus->close();

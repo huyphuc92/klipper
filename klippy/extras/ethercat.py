@@ -18,6 +18,7 @@ ERROR_NAMES = {
     4: 'slave left OP', 5: 'configured servo not found', 6: 'servo fault',
     7: 'servo enable timeout', 8: 'move while servo disabled',
     9: 'stepper too far in past', 10: 'realtime thread setup failed',
+    11: 'lost contact with klippy',
 }
 CIA402_STATES = [
     (0x4f, 0x00, 'not ready'), (0x4f, 0x40, 'switch on disabled'),
@@ -74,7 +75,7 @@ class MCU_EtherCATStepper(stepper.MCU_stepper):
             "ecat_servo_query oid=%c",
             "ecat_servo_status oid=%c enabled=%c statusword=%hu"
             " error_code=%hu position=%i following_error=%i target=%i"
-            " inputs=%u steps=%i", oid=oid)
+            " inputs=%u steps=%i torque=%hi", oid=oid)
     def setup_enable_line(self):
         from . import stepper_enable
         line = stepper_enable.StepperEnablePin(EtherCATEnable(self), 0)
@@ -118,6 +119,7 @@ class MCU_EtherCATStepper(stepper.MCU_stepper):
             'following_error': params['following_error'],
             'following_error_mm': params['following_error'] / cpm,
             'digital_inputs': params['inputs'],
+            'torque': params['torque'] * 0.1,
             'steps': params['steps'],
         }
         return self._status
@@ -143,6 +145,10 @@ class PrinterEtherCAT:
         self.auto_enable = config.getboolean('auto_enable_on_home', True)
         self.startup_timeout = config.getfloat('startup_timeout', 15.,
                                                minval=1.)
+        # The mcu disables the servos if klippy stops polling it
+        self.host_timeout = config.getfloat('host_timeout', 5., minval=0.)
+        if self.host_timeout and self.host_timeout < 2.:
+            raise config.error("ethercat host_timeout must be 0 or >= 2")
         self.config_section = config
         self.servos = []
         self.master_status = {}
@@ -176,8 +182,12 @@ class PrinterEtherCAT:
                                " section for the EtherCAT klipper_mcu)"
                                % (self.mcu_name, self.mcu_name))
         self.mcu.register_config_callback(self._build_config)
-        self.mcu.register_serial_response(
-            self._handle_error, "ecat_error code=%c slave=%c value=%u msg=%*s")
+        err_fmt = "ecat_error code=%c slave=%c value=%u msg=%*s"
+        if hasattr(self.mcu, 'register_serial_response'):
+            self.mcu.register_serial_response(self._handle_error, err_fmt)
+        else:
+            # Older klippy (eg, FlyOS Dec 2025)
+            self.mcu.register_response(self._handle_error, "ecat_error")
     def get_mcu(self):
         return self.mcu
     def _build_config(self):
@@ -185,9 +195,10 @@ class PrinterEtherCAT:
             self.interface.encode())])
         self.mcu.add_config_cmd(
             "config_ecat_master interface=%s cycle_us=%d cpu=%d priority=%d"
-            " use_dc=%d sync0_shift_us=%d"
+            " use_dc=%d sync0_shift_us=%d host_timeout_ms=%d"
             % (iface, int(self.cycle_time * 1000000. + .5), self.cpu & 0xff,
-               self.priority, self.use_dc, self.sync0_shift))
+               self.priority, self.use_dc, self.sync0_shift,
+               int(self.host_timeout * 1000.)))
         # Start the bus once all servo axes have been configured
         self.mcu.add_config_cmd("ecat_master_start", is_init=True)
         self.query_master_cmd = self.mcu.lookup_query_command(
@@ -334,11 +345,11 @@ class PrinterEtherCAT:
             lines.append(
                 "%s (slave %d): %s enabled=%s statusword=0x%04x"
                 " error=0x%04x position=%d following_error=%d (%.4fmm)"
-                " inputs=0x%08x" % (
+                " torque=%.1f%% inputs=0x%08x" % (
                     s.get_name(), st['slave'], st['state'], st['enabled'],
                     st['statusword'], st['error_code'], st['position'],
                     st['following_error'], st['following_error_mm'],
-                    st['digital_inputs']))
+                    st['torque'], st['digital_inputs']))
         if self.last_error:
             lines.append("Last error: %s" % (self.last_error,))
         gcmd.respond_info("\n".join(lines))

@@ -274,20 +274,23 @@ def PrinterStepper(config, units_in_radians=False):
         # Servo drive on an EtherCAT bus (see klippy/extras/ethercat.py)
         ethercat = printer.load_object(config, 'ethercat')
         mcu_stepper = ethercat.setup_servo_stepper(config, units_in_radians)
-    else:
-        # Stepper definition
-        ppins = printer.lookup_object('pins')
-        step_pin = config.get('step_pin')
-        step_pin_params = ppins.lookup_pin(step_pin, can_invert=True)
-        dir_pin = config.get('dir_pin')
-        dir_pin_params = ppins.lookup_pin(dir_pin, can_invert=True)
-        rotation_dist, steps_per_rotation = parse_step_distance(
-            config, units_in_radians, True)
-        step_pulse_duration = config.getfloat('step_pulse_duration', None,
-                                              minval=0., maxval=.001)
-        mcu_stepper = MCU_stepper(config, step_pin_params, dir_pin_params,
-                                  rotation_dist, steps_per_rotation,
-                                  step_pulse_duration, units_in_radians)
+        for mname in ['stepper_enable', 'force_move', 'motion_report']:
+            m = printer.load_object(config, mname)
+            m.register_stepper(config, mcu_stepper)
+        return mcu_stepper
+    # Stepper definition
+    ppins = printer.lookup_object('pins')
+    step_pin = config.get('step_pin')
+    step_pin_params = ppins.lookup_pin(step_pin, can_invert=True)
+    dir_pin = config.get('dir_pin')
+    dir_pin_params = ppins.lookup_pin(dir_pin, can_invert=True)
+    rotation_dist, steps_per_rotation = parse_step_distance(
+        config, units_in_radians, True)
+    step_pulse_duration = config.getfloat('step_pulse_duration', None,
+                                          minval=0., maxval=.001)
+    mcu_stepper = MCU_stepper(config, step_pin_params, dir_pin_params,
+                              rotation_dist, steps_per_rotation,
+                              step_pulse_duration, units_in_radians)
     # Register with helper modules
     for mname in ['stepper_enable', 'force_move', 'motion_report']:
         m = printer.load_object(config, mname)

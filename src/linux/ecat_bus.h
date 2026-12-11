@@ -25,6 +25,7 @@ struct ecat_pdo_in {
     uint16_t error_code;        // 603Fh
     uint16_t statusword;        // 6041h
     int32_t position_actual;    // 6064h
+    int16_t torque_actual;      // 6077h (0.1% of rated torque)
     int32_t following_error;    // 60F4h
     uint32_t digital_inputs;    // 60FDh
 };
@@ -54,7 +55,9 @@ struct ecat_bus_ops {
     // Check (non-realtime) that all slaves are still OPERATIONAL.
     // Returns 0 if ok.
     int (*check_state)(char *errbuf, int errlen);
-    // Return bus to INIT and close the socket
+    // Return bus to INIT and close the socket.  Callers should first
+    // disable the drives (see ecat_master.c) - stopping the frames while
+    // a drive is enabled raises a drive error (Omron error 83).
     void (*close)(void);
 };
 
@@ -100,8 +103,9 @@ cia402_next_controlword(uint16_t sw, int enable, uint32_t cycle)
 {
     switch (cia402_state(sw)) {
     case CIA402_FAULT:
-        // Fault reset is triggered on a rising edge of bit 7
-        return (cycle & 0x10) ? CW_FAULT_RESET : CW_DISABLE_VOLTAGE;
+        // Fault reset is triggered on a rising edge of bit 7 (100ms
+        // pulses, as verified on the Omron 1S for error 83)
+        return (cycle % 200) < 100 ? CW_FAULT_RESET : CW_DISABLE_VOLTAGE;
     case CIA402_SWITCH_ON_DISABLED:
         return CW_SHUTDOWN;
     case CIA402_READY_TO_SWITCH_ON:
@@ -116,5 +120,26 @@ cia402_next_controlword(uint16_t sw, int enable, uint32_t cycle)
         return CW_DISABLE_VOLTAGE;
     }
 }
+
+// Phase controller keeping the Linux cycle aligned with the DC SYNC0
+// event (same algorithm as the verified phase 1 test, ecmove.c): the
+// cyclic frame is sent 'sync_offset' ns after SYNC0.  Returns the time
+// correction to add to the next cycle.
+static inline int64_t
+ecat_dc_sync(int64_t dc_time, int64_t cycle_ns, int64_t sync_offset
+             , int64_t *integral, int64_t *phase_error)
+{
+    int64_t delta = (dc_time - sync_offset) % cycle_ns;
+    if (delta > cycle_ns / 2)
+        delta -= cycle_ns;
+    if (delta > 0)
+        (*integral)++;
+    if (delta < 0)
+        (*integral)--;
+    *phase_error = delta;
+    return -(delta / 100) - (*integral / 20);
+}
+
+#define ECAT_DC_SYNC_OFFSET_NS 50000
 
 #endif // ecat_bus.h

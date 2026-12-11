@@ -173,11 +173,13 @@ command_ecat_servo_query(uint32_t *args)
     struct ecat_axis *a = ecat_stepper_oid_lookup(oid)->axis;
     sendf("ecat_servo_status oid=%c enabled=%c statusword=%hu error_code=%hu"
           " position=%i following_error=%i target=%i inputs=%u steps=%i"
+          " torque=%hi"
           , oid, atomic_load(&a->is_enabled), atomic_load(&a->statusword)
           , atomic_load(&a->error_code), atomic_load(&a->position_actual)
           , atomic_load(&a->following_error)
           , atomic_load(&a->target_position)
-          , atomic_load(&a->digital_inputs), atomic_load(&a->pos_pub));
+          , atomic_load(&a->digital_inputs), atomic_load(&a->pos_pub)
+          , (int16_t)atomic_load(&a->torque));
 }
 DECL_COMMAND_FLAGS(command_ecat_servo_query, HF_IN_SHUTDOWN,
                    "ecat_servo_query oid=%c");

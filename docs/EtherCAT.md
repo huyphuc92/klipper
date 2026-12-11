@@ -7,7 +7,9 @@ có gắn EtherCAT master SOEM.
 
 > **Cảnh báo an toàn.** Servo mạnh hơn stepper rất nhiều. Khi thử lần đầu
 > hãy tháo tải cơ khí, giới hạn mô-men trong servo, và nối nút E-stop cứng
-> vào ngõ STO của servo. Phần mềm này chưa được thử với servo thật.
+> vào ngõ STO của servo. Phần backend SOEM dựa trên trình tự đã chạy được ở
+> giai đoạn 1 (phase1/ecmove.c) nhưng bản tích hợp vào Klipper chưa chạy
+> trên servo thật.
 
 ## Kiến trúc
 
@@ -29,28 +31,45 @@ klippy (host)  --queue_step-->  klipper_mcu "ecat"  --EtherCAT 1 ms-->  servo
   sang số xung encoder (`counts = steps * encoder_resolution /
   steps_per_rotation`), ghi `607Ah Target position`, chạy máy trạng thái
   CiA 402 và trao đổi process data với servo.
-* Mapping PDO được ghi rõ qua SDO (1600h/1A00h): RxPDO = 6040h, 607Ah;
-  TxPDO = 603Fh, 6041h, 6064h, 60F4h, 60FDh. Chế độ 6060h = 8 (CSP).
-* Distributed Clocks: SYNC0 = chu kỳ, vòng PI chỉnh pha chu kỳ Linux theo
-  đồng hồ DC (mẫu chuẩn của SOEM).
+* Dùng PDO mặc định của Omron 1S (đã kiểm chứng ở giai đoạn 1):
+  RxPDO 1701h (12 byte: 6040h, 607Ah, 60B8h, 60FEh),
+  TxPDO 1B01h (28 byte: 603Fh, 6041h, 6064h, 6077h, 60F4h, 60B9h, 60BAh,
+  60BCh, 60FDh).
+* Khởi động bus theo đúng trình tự giai đoạn 1: PRE-OP → `ecx_readstate`
+  → đọc SDO "mồi" 6041h → nếu servo đang lỗi (ví dụ lỗi 83) thì xung
+  6040h = 0x80 qua SDO → ghi 6060h = 8 (CSP) và đọc lại → DC → SYNC0 1 ms
+  → SAFE-OP → OP.
+* Distributed Clocks: SYNC0 = chu kỳ, khung gửi 50 µs sau SYNC0, bộ chỉnh
+  pha giống ecmove.c (đã chạy soak 30 phút, 0 lỗi WKC).
+* Tắt servo luôn theo trình tự đã kiểm chứng: 0x07 (disable operation,
+  servo hãm và đóng phanh) trong 50 ms rồi 0x00 (disable voltage). Áp dụng
+  cho M84, shutdown của Klipper, `FIRMWARE_RESTART`, `systemctl stop`
+  (SIGTERM) và khi mất liên lạc với klippy. Sau đó bus mới về INIT, nên
+  không còn lỗi 83 do dừng khung đột ngột.
 * Khi bật servo, vị trí đích được đặt bằng vị trí thực của servo (không
   nhảy). Mọi lỗi (mất khung, servo báo lỗi, di chuyển khi servo chưa bật,
   ...) làm `klipper_mcu` shutdown; luồng thời gian thực cho servo Quick stop.
 
-## Build trên Fly C5
+## Cài lên Fly C5
+
+### 1. Build klipper_mcu "ecat"
+
 
 FlyOS không có cmake nên SOEM được build bằng Makefile riêng
 (`scripts/ethercat/soem.mk`).
 
 ```
-cd ~/klipper
+git clone -b claude/project-thread-dwhxcq https://github.com/huyphuc92/klipper ~/klipper-ecat
+cd ~/klipper-ecat
 scripts/ethercat/fetch_soem.sh            # tải SOEM v2.0.1 vào lib/soem
-make menuconfig KCONFIG_CONFIG=config.ecat
-#   Micro-controller Architecture: Linux process
-#   [*] EtherCAT servo master (replaces step/dir steppers)
-#   [*] Use SOEM for real EtherCAT hardware
+printf 'CONFIG_MACH_LINUX=y\nCONFIG_WANT_ETHERCAT=y\n' > config.ecat
+make KCONFIG_CONFIG=config.ecat OUT=out_ecat/ olddefconfig
 make KCONFIG_CONFIG=config.ecat OUT=out_ecat/
+make -f scripts/ethercat/soem.mk SOEM_OUT=out_ecat/soem/   # công cụ thử
 ```
+
+(`make menuconfig KCONFIG_CONFIG=config.ecat` cũng được: chọn "Linux
+process" và bật "EtherCAT servo master".)
 
 Kết quả:
 
@@ -59,7 +78,9 @@ Kết quả:
 * `make -f scripts/ethercat/soem.mk SOEM_OUT=out_ecat/soem/` còn build
   `out_ecat/soem/ecat_test` (chương trình thử giai đoạn 1)
 
-Chạy như một dịch vụ riêng (không đụng tới `klipper-mcu` có sẵn):
+### 2. Chạy như một dịch vụ riêng
+
+Không đụng tới `klipper-mcu` có sẵn (`/usr/local/bin/klipper_mcu`):
 
 ```
 sudo cp out_ecat/klipper.elf /usr/local/bin/klipper_ecat_mcu
@@ -69,6 +90,29 @@ sudo systemctl enable --now klipper-ecat-mcu
 
 `klipper_mcu` chạy với `-r` (SCHED_FIFO 49, mlockall); luồng `ecat-rt`
 chạy SCHED_FIFO 80 trên CPU 3 (đã `isolcpus=3 nohz_full=3`).
+
+Không chạy `ecat_test`/`ecmove` cùng lúc với dịch vụ này: chỉ một master
+được dùng eth0.
+
+### 3. Phần host (klippy)
+
+FlyOS dùng klippy riêng ở `/root/klipper` (không phải git). Có hai cách:
+
+* Cài module vào klippy của FlyOS (giữ nguyên bản FlyOS, chỉ thêm
+  `extras/ethercat.py` và sửa nhỏ `stepper.py`, `extras/stepper_enable.py`;
+  file gốc được giữ lại với đuôi `.orig-ethercat`):
+
+  ```
+  python3 scripts/ethercat/install_host.py /root/klipper/klippy --dry-run
+  python3 scripts/ethercat/install_host.py /root/klipper/klippy
+  sudo systemctl restart klipper
+  # gỡ: python3 scripts/ethercat/install_host.py /root/klipper/klippy --revert
+  ```
+
+* Hoặc chạy klippy từ bản clone của fork (đổi đường dẫn trong dịch vụ
+  klipper).
+
+Script đã thử với `stepper.py` lấy từ board (bản Dec 2025).
 
 ## Thử không cần servo (giả lập)
 
@@ -109,6 +153,8 @@ restart_method: command
 mcu: ecat
 interface: eth0          # hoặc "sim"
 #cycle_time: 0.001
+#host_timeout: 5         # mất liên lạc klippy quá 5 s khi servo đang bật
+                         # thì MCU tắt servo và shutdown (0 = không kiểm tra)
 #cpu: 3                  # CPU cho luồng thời gian thực (-1 = không ghim)
 #priority: 80            # SCHED_FIFO, phải lớn hơn 49 của klipper_mcu
 #distributed_clocks: True
@@ -147,10 +193,31 @@ Trạng thái có trong `printer.ethercat` (Mainsail/Fluidd/macro):
 `master.state`, `master.max_latency_us`, `servos.<tên>.following_error_mm`,
 ...
 
+## Kiểm tra qua cửa giai đoạn 2 (motor không tải)
+
+1. `ETHERCAT_STATUS`: `state=op`, `realtime=True`, `lost_frames=0`.
+2. `ETHERCAT_ENABLE` rồi `FORCE_MOVE STEPPER=stepper_x DISTANCE=10
+   VELOCITY=10` và `DISTANCE=-10`: trục quay đúng chiều và đúng quãng
+   đường (10 mm = 10/rotation_distance vòng).
+3. `SET_KINEMATIC_POSITION X=100` rồi vài lệnh `G1 X...`.
+4. Macro chạy 1000 lần di chuyển rồi về vị trí ban đầu; so `position`
+   trong `ETHERCAT_STATUS` trước và sau (lệch tối đa vài xung).
+5. `sudo systemctl stop klipper` khi servo đang bật: sau `host_timeout`
+   giây servo phải tắt (MCU báo `ecat: lost contact with klippy`).
+6. `sudo systemctl stop klipper-ecat-mcu` khi servo đang bật: servo tắt
+   êm, lần khởi động sau không có lỗi 83.
+
+## Vì sao không dùng "chân ảo"
+
+Có thể khai báo chân ảo (`step_pin: ecat:ecat0_step`) để không phải sửa
+`stepper.py`, nhưng khi đó vẫn phải giả lập GPIO trong
+`src/linux/gpio.c`, và không có chỗ để báo thời gian chờ bật servo (nhả
+phanh) cho klippy. Cách hiện tại chỉ sửa vài dòng ở host và
+`install_host.py` áp các sửa đó tự động.
+
 ## Giới hạn hiện tại
 
-* Chưa thử với servo thật; mapping PDO 1600h/1A00h và thời gian bật servo
-  cần kiểm tra trên Omron 1S.
+* Bản tích hợp vào Klipper chưa chạy trên servo thật.
 * Chưa có endstop ảo từ ngõ vào servo (60FDh) và chưa bù độ trễ cố định
   giữa servo và stepper trên STM32 (giai đoạn 3).
 * Một MCU "ecat" chỉ chứa servo EtherCAT (không có step/dir stepper).
