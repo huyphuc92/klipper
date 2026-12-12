@@ -16,8 +16,9 @@ có gắn EtherCAT master SOEM.
 ```
 klippy (host)  --queue_step-->  klipper_mcu "ecat"  --EtherCAT 1 ms-->  servo
                                  ├─ luồng lệnh Klipper (như MCU thường)
-                                 ├─ ecat-mgmt: dò bus, PDO, CSP, DC, OP
-                                 └─ ecat-rt: SCHED_FIFO, ghim CPU 3
+                                 ├─ ecat-mgmt: dò bus, PDO, CSP, DC, OP (rồi thoát)
+                                 └─ ecat-rt: SCHED_FIFO, ghim CPU 3; PDO mỗi chu kỳ,
+                                    sau đó 1 datagram SDO/ESC/AL status nếu cần
 ```
 
 * Phía host không thay đổi cách tính quỹ đạo: input shaper, pressure

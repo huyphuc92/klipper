@@ -10,11 +10,13 @@
 //    (ecat_stepper.c).  A periodic timer polls the realtime thread for
 //    errors and turns them into a Klipper shutdown.
 //  - "ecat-mgmt" thread: brings the bus up (scan, PDO mapping, CSP mode,
-//    DC, SAFE-OP -> OP) and later checks slave states.  Not realtime.
+//    DC, SAFE-OP -> OP) and then exits.  Not realtime.
 //  - "ecat-rt" thread: SCHED_FIFO, pinned to one CPU.  Every cycle it
 //    converts the queued step sequence into an absolute position for each
 //    drive (607Ah), runs the CiA 402 state machine and exchanges process
-//    data with the drives.
+//    data with the drives.  Once the bus is OP it also does all non
+//    cyclic traffic (SDO, ESC registers, slave state check), one short
+//    datagram per cycle after the cyclic frame.
 
 #define _GNU_SOURCE
 #include <errno.h> // EINTR
@@ -85,9 +87,9 @@ static struct {
     atomic_uint max_send_ns, max_exchange_ns;
     // Command thread polling
     struct timer poll_timer;
-    // SDO request handed from the command thread to the mgmt thread.
+    // SDO request handed from the command thread to the rt thread.
     // sdo_state: SDO_IDLE -> SDO_PENDING (command thread) -> SDO_DONE
-    // (mgmt thread) -> SDO_IDLE (command thread, after reporting)
+    // (rt thread) -> SDO_IDLE (command thread, after reporting)
     atomic_int sdo_state;
     struct {
         uint8_t seq, slave, type, write, sub, size;
@@ -309,6 +311,70 @@ update_frame_timing(int64_t send_ns, int64_t exchange_ns, int64_t cycle_ns)
     }
 }
 
+// Non cyclic bus traffic, done by the realtime thread right after the
+// cyclic exchange so that only one thread ever uses the network card:
+// a pending SDO / register request advances by one datagram per cycle,
+// otherwise the slave states are checked about once per second.
+#define STATE_CHECK_NS 1000000000LL
+#define REG_TIMEOUT_US 50000
+
+static void
+rt_service_mailbox(int64_t cycle_ns)
+{
+    static struct ecat_mbx_req req;
+    static int active;
+    static uint32_t check_cycles;
+    if (!atomic_load(&Ecat.sdo_ready))
+        return;
+    if (!active && atomic_load_explicit(&Ecat.sdo_state, memory_order_acquire)
+        == SDO_PENDING) {
+        memset(&req, 0, sizeof(req));
+        req.type = Ecat.sdo.type == MBX_REG ? ECAT_MBX_REG : ECAT_MBX_SDO;
+        req.slave = Ecat.sdo.slave;
+        req.write = Ecat.sdo.write;
+        req.index = Ecat.sdo.index;
+        req.sub = Ecat.sdo.sub;
+        req.size = Ecat.sdo.size;
+        if (req.size > ECAT_SDO_MAX)
+            req.size = ECAT_SDO_MAX;
+        if (req.write)
+            memcpy(req.data, &Ecat.sdo.value, sizeof(Ecat.sdo.value));
+        uint32_t timeout_us = Ecat.sdo.timeout_us;
+        if (!timeout_us || req.type == ECAT_MBX_REG)
+            timeout_us = REG_TIMEOUT_US;
+        req.timeout_cycles = (uint64_t)timeout_us * 1000 / cycle_ns + 10;
+        active = 1;
+    }
+    if (active) {
+        if (!Ecat.bus->mbx_cycle(&req))
+            return;
+        active = 0;
+        int size = req.result_size;
+        if (req.ret || size < 0 || size > ECAT_SDO_MAX)
+            size = 0;
+        if (!Ecat.sdo.write) {
+            uint32_t value = 0;
+            memcpy(&value, req.data, size < 4 ? size : 4);
+            Ecat.sdo.value = value;
+            memcpy(Ecat.sdo.data, req.data, sizeof(Ecat.sdo.data));
+        }
+        Ecat.sdo.result_size = size;
+        Ecat.sdo.abort_code = req.abort_code;
+        Ecat.sdo.status = req.ret ? SDO_ST_ABORT : SDO_ST_OK;
+        atomic_store_explicit(&Ecat.sdo_state, SDO_DONE
+                              , memory_order_release);
+        return;
+    }
+    if (++check_cycles < STATE_CHECK_NS / cycle_ns || atomic_load(&Ecat.error)
+        || atomic_load(&Ecat.stopping))
+        return;
+    check_cycles = 0;
+    char err[96];
+    err[0] = '\0';
+    if (Ecat.bus->check_state(err, sizeof(err)))
+        ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
+}
+
 static void *
 ecat_rt_thread(void *arg)
 {
@@ -490,6 +556,8 @@ ecat_rt_thread(void *arg)
                                 , &dc_integral, &phase);
             atomic_store(&Ecat.dc_error_ns, (int)phase);
         }
+
+        rt_service_mailbox(cycle_ns);
     }
     return NULL;
 }
@@ -497,40 +565,6 @@ ecat_rt_thread(void *arg)
 /****************************************************************
  * Management thread (bus bringup and supervision)
  ****************************************************************/
-
-// Serve a pending SDO / register read request (mgmt thread)
-static void
-service_sdo(void)
-{
-    if (atomic_load_explicit(&Ecat.sdo_state, memory_order_acquire)
-        != SDO_PENDING)
-        return;
-    uint8_t buf[ECAT_SDO_MAX];
-    memset(buf, 0, sizeof(buf));
-    uint32_t abort_code = 0;
-    int ret, size = Ecat.sdo.size;
-    if (Ecat.sdo.type == MBX_REG) {
-        ret = Ecat.bus->reg_read(Ecat.sdo.slave, Ecat.sdo.index, buf, size);
-    } else {
-        if (Ecat.sdo.write)
-            memcpy(buf, &Ecat.sdo.value, sizeof(Ecat.sdo.value));
-        ret = Ecat.bus->sdo(Ecat.sdo.slave, Ecat.sdo.write, Ecat.sdo.index
-                            , Ecat.sdo.sub, buf, &size, Ecat.sdo.timeout_us
-                            , &abort_code);
-    }
-    if (ret || size < 0 || size > ECAT_SDO_MAX)
-        size = 0;
-    if (!Ecat.sdo.write) {
-        uint32_t value = 0;
-        memcpy(&value, buf, size < 4 ? size : 4);
-        Ecat.sdo.value = value;
-        memcpy(Ecat.sdo.data, buf, sizeof(buf));
-    }
-    Ecat.sdo.result_size = size;
-    Ecat.sdo.abort_code = abort_code;
-    Ecat.sdo.status = ret ? SDO_ST_ABORT : SDO_ST_OK;
-    atomic_store_explicit(&Ecat.sdo_state, SDO_DONE, memory_order_release);
-}
 
 static int
 start_rt_thread(void)
@@ -598,25 +632,12 @@ ecat_mgmt_thread(void *arg)
         }
     }
     atomic_store(&Ecat.bus_state, BS_OP);
-    // Supervise the slaves and serve SDO requests.  SDO access stays
+    // From here on the realtime thread also serves SDO / register
+    // requests and checks the slave states (see rt_service_mailbox()):
+    // only that thread touches the network card.  SDO access stays
     // available after an error (to read drive diagnostics) as long as the
     // bus was brought up.
-    int ticks = 0;
     atomic_store(&Ecat.sdo_ready, 1);
-    while (!atomic_load(&Ecat.stopping)) {
-        ts.tv_nsec = 5000000;
-        nanosleep(&ts, NULL);
-        service_sdo();
-        // Slave state check (ecx_readstate) only once per second: it
-        // shares the network card (SOEM tx/rx locks) with the rt thread,
-        // and a slave leaving OP already shows up as a working counter
-        // error in the cyclic frame within WKC_ERROR_LIMIT cycles.
-        if (++ticks < 200 || atomic_load(&Ecat.error))
-            continue;
-        ticks = 0;
-        if (Ecat.bus->check_state(err, sizeof(err)))
-            ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
-    }
     return NULL;
 }
 
@@ -681,24 +702,15 @@ hybrid_check_state(char *errbuf, int errlen)
 }
 
 static int
-hybrid_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
-           , int *size, int timeout_us, uint32_t *abort_code)
+hybrid_mbx_cycle(struct ecat_mbx_req *req)
 {
     int n = Ecat.real_count;
-    if (slave < n)
-        return Ecat.real->sdo(slave, write, index, sub, data, size
-                              , timeout_us, abort_code);
-    return ecat_bus_sim.sdo(slave - n, write, index, sub, data, size
-                            , timeout_us, abort_code);
-}
-
-static int
-hybrid_reg_read(int slave, uint16_t addr, uint8_t *data, int size)
-{
-    int n = Ecat.real_count;
-    if (slave < n)
-        return Ecat.real->reg_read(slave, addr, data, size);
-    return ecat_bus_sim.reg_read(slave - n, addr, data, size);
+    if (req->slave < n)
+        return Ecat.real->mbx_cycle(req);
+    req->slave -= n;
+    int ret = ecat_bus_sim.mbx_cycle(req);
+    req->slave += n;
+    return ret;
 }
 
 static void
@@ -712,7 +724,7 @@ static const struct ecat_bus_ops hybrid_bus = {
     .name = "hybrid",
     .init = hybrid_init, .go_op = hybrid_go_op, .exchange = hybrid_exchange,
     .dc_time = hybrid_dc_time, .check_state = hybrid_check_state,
-    .sdo = hybrid_sdo, .reg_read = hybrid_reg_read, .close = hybrid_close,
+    .mbx_cycle = hybrid_mbx_cycle, .close = hybrid_close,
 };
 
 

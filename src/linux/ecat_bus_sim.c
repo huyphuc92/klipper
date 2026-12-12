@@ -385,7 +385,7 @@ sim_diag_history(struct sim_slave *s, uint8_t sub, uint8_t *data, int *size
 
 static int
 sim_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
-        , int *size, int timeout_us, uint32_t *abort_code)
+        , int *size, int unused, uint32_t *abort_code)
 {
     *abort_code = 0;
     if (slave < 0 || slave >= ECAT_MAX_SLAVES) {
@@ -461,6 +461,21 @@ sim_reg_read(int slave, uint16_t addr, uint8_t *data, int size)
     return 0;
 }
 
+static int
+sim_mbx_cycle(struct ecat_mbx_req *r)
+{
+    int size = r->size;
+    uint32_t abort_code = 0;
+    if (r->type == ECAT_MBX_REG)
+        r->ret = sim_reg_read(r->slave, r->index, r->data, size);
+    else
+        r->ret = sim_sdo(r->slave, r->write, r->index, r->sub, r->data
+                         , &size, 0, &abort_code);
+    r->abort_code = abort_code;
+    r->result_size = r->ret ? 0 : size;
+    return 1;
+}
+
 static void
 sim_close(void)
 {
@@ -484,5 +499,5 @@ const struct ecat_bus_ops ecat_bus_sim = {
     .name = "sim",
     .init = sim_init, .go_op = sim_go_op, .exchange = sim_exchange,
     .dc_time = sim_dc_time, .check_state = sim_check_state,
-    .sdo = sim_sdo, .reg_read = sim_reg_read, .close = sim_close,
+    .mbx_cycle = sim_mbx_cycle, .close = sim_close,
 };

@@ -32,6 +32,25 @@ struct ecat_pdo_in {
     uint32_t digital_inputs;    // 60FDh
 };
 
+// Mailbox (CoE SDO) or ESC register request handled by mbx_cycle()
+enum { ECAT_MBX_SDO, ECAT_MBX_REG };
+struct ecat_mbx_req {
+    // Request
+    int type, slave, write;             // slave is 0 based
+    uint16_t index;                     // SDO index or ESC register address
+    uint8_t sub;
+    int size;                           // write size / read buffer size
+    uint8_t data[ECAT_SDO_MAX];
+    uint32_t timeout_cycles;
+    // Result
+    int ret;                            // 0 ok, -1 failed
+    uint32_t abort_code;
+    int result_size;
+    // Backend state
+    int step;
+    uint32_t cycles, tries;
+};
+
 struct ecat_bus_config {
     const char *ifname;         // network interface ("eth0") or "sim"
     uint32_t cycle_ns;          // cycle time in nanoseconds
@@ -54,22 +73,18 @@ struct ecat_bus_ops {
                     , int count);
     // Return the last DC reference time (ns) or 0 if no DC
     int64_t (*dc_time)(void);
-    // Check (non-realtime) that all slaves are still OPERATIONAL.
-    // Returns 0 if ok.
+    // Check that all slaves are still OPERATIONAL.  Called by the realtime
+    // thread about once per second right after exchange(); must cost no
+    // more than one short datagram in the normal case.  Returns 0 if ok.
     int (*check_state)(char *errbuf, int errlen);
-    // CoE SDO transfer with one slave (0 based): writes of up to 4 bytes,
-    // reads of up to ECAT_SDO_MAX bytes.  Not
-    // realtime: called from the management thread while the realtime
-    // thread keeps exchanging process data (SOEM serialises the frames
-    // internally).  For a read '*size' is the buffer size on entry and
-    // the object size on return.  Returns 0 on success, otherwise -1 and
-    // '*abort_code' holds the SDO abort code (0 if none, eg timeout).
-    int (*sdo)(int slave, int write, uint16_t index, uint8_t sub
-               , uint8_t *data, int *size, int timeout_us
-               , uint32_t *abort_code);
-    // Read 'size' bytes of ESC registers (eg, 0300h error counters) of
-    // one slave.  Same threading rules as sdo().  Returns 0 on success.
-    int (*reg_read)(int slave, uint16_t addr, uint8_t *data, int size);
+    // Non-realtime mailbox / register access, called by the realtime
+    // thread once per cycle right after exchange() while a request is
+    // active.  Each call issues at most one short datagram so the cyclic
+    // frame is never delayed and only one thread ever uses the network
+    // card (SDO from another thread blocked the cyclic exchange for ~8 ms
+    // and caused Omron error 83.03).  Returns 1 when the request is
+    // finished (result fields filled), 0 while still in progress.
+    int (*mbx_cycle)(struct ecat_mbx_req *req);
     // Return bus to INIT and close the socket.  Callers should first
     // disable the drives (see ecat_master.c) - stopping the frames while
     // a drive is enabled raises a drive error (Omron error 83).

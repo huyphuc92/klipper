@@ -25,12 +25,14 @@ làm vòng dòng/vận tốc ở tần số cao, Klipper chỉ điều phối v�
 
 ## Cách hoạt động bên trong
 
-* SDO (mailbox CoE) chạy ở luồng `ecat-mgmt` (không realtime) trong
-  klipper_mcu, song song với luồng realtime `ecat-rt` đang trao đổi PDO.
-  SOEM tự tuần tự hoá các khung Ethernet (mutex `getindex/tx/rx` trong
-  `nicdrv.c`), giống cách `ecatcheck` trong ví dụ SOEM. Luồng lệnh của
-  klipper_mcu không bị chặn: host gửi `ecat_sdo_request` rồi hỏi kết quả
-  bằng `ecat_sdo_query` mỗi 5 ms.
+* SDO (mailbox CoE), đọc thanh ghi ESC và kiểm tra trạng thái slave đều do
+  luồng realtime `ecat-rt` làm, ngay sau khung chu kỳ: mỗi chu kỳ tối đa
+  một datagram ngắn (FPRD/FPWR, timeout 300 µs), máy trạng thái CoE
+  upload/download tự viết (`soem_mbx_cycle` trong `ecat_bus_soem.c`). Chỉ
+  một luồng dùng card mạng nên khung chu kỳ không bao giờ phải chờ. Một
+  SDO mất khoảng 4–6 chu kỳ. Luồng lệnh của klipper_mcu không bị chặn:
+  host gửi `ecat_sdo_request` rồi hỏi kết quả bằng `ecat_sdo_query` mỗi
+  5 ms. Luồng `ecat-mgmt` chỉ đưa bus lên OP rồi thoát.
 * Mỗi lần chỉ một SDO; giá trị tối đa 4 byte (đủ cho mọi tham số gain).
 * Luồng realtime cộng dồn thống kê mỗi chu kỳ (sai lệch bám 60F4h và mô-men
   6077h: số mẫu, trung bình, RMS, min, max) cho từng trục. Lệnh
@@ -116,21 +118,19 @@ canh tải hệ thống, không chỉ dựa vào độ trễ đo ở master.
 * Khi Klipper dừng hẳn, dùng `ecat_sdo --diag` (scripts/ethercat) để đọc
   cùng các thông tin này.
 
-Thay đổi liên quan đến độ trễ: luồng `ecat-mgmt` trước đây gọi
-`ecx_readstate` mỗi 50 ms trên cùng card mạng với luồng realtime (dùng
-chung khoá tx/rx của SOEM). Giờ chỉ gọi mỗi 1 s: một slave rời OP đã làm
-sai working counter của khung chu kỳ và bị phát hiện sau 3 chu kỳ. Mỗi lần
-SDO cũng thêm vài khung mailbox; đặt `drive_counter_interval: 0` nếu muốn
-loại hẳn yếu tố này khi đo.
+**Bộ đếm drive chỉ đọc khi cần.** `drive_counter_interval` mặc định 0:
+không đọc định kỳ. Khi cần debug, đọc một lần bằng `ETHERCAT_STATUS DRIVE=1`,
+`ETHERCAT_ESC_COUNTERS`, `ETHERCAT_DIAG_HISTORY` hoặc `ETHERCAT_SDO_READ`.
 
-**Cảnh báo (12/12/2026):** sau khi cài PR 2 lên board, servo X thật báo
-83.03 thường xuyên (cả khi đứng yên vài giây) trong khi phía master không
-thấy khung trễ nào, watchdog dữ liệu quá trình của drive tăng. Nghi phạm
-chính là SDO (mailbox) chạy song song với khung chu kỳ khi bus ở OP, trước
-hết là lần đọc `1C32h` mỗi 5 s. Vì vậy `drive_counter_interval` mặc định
-về 0. Nếu xác nhận đúng, mọi SDO lúc OP (kể cả `ETHERCAT_TUNE`) sẽ chuyển
-sang chạy trong luồng realtime, mỗi chu kỳ một datagram ngay sau khung chu
-kỳ, thay vì luồng `ecat-mgmt`.
+**Sự cố 83.03 (12/12/2026) và cách sửa:** sau khi cài PR 2 lên board,
+servo X thật báo 83.03 thường xuyên (cả khi đứng yên) trong khi phía master
+thấy `max_send` 7–8 ms trùng đúng các lần đọc `1C32h` mỗi 5 s. Nguyên nhân:
+`ecx_SDOread` gọi từ luồng `ecat-mgmt` giữ khoá/socket chung của SOEM và
+chặn `ecx_send/receive_processdata` của luồng realtime khoảng 8 ms. Bản
+sửa: toàn bộ mailbox, thanh ghi ESC và `ecx_readstate` chuyển vào luồng
+realtime như mô tả ở mục "Cách hoạt động bên trong"; kiểm tra trạng thái
+slave giờ là một BRD thanh ghi AL status mỗi giây, chỉ khi bất thường mới
+đọc từng slave. Không còn luồng nào khác gửi khung khi bus ở OP.
 
 Chưa xác minh trên drive thật:
 

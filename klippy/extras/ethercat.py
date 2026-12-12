@@ -383,8 +383,8 @@ class PrinterEtherCAT:
         self.sim_slaves = config.getint('sim_slaves', 0, minval=0, maxval=7)
         # Period of the SDO read of the drives' own missed frame counters
         # (1C32h:0B SM-Event Missed, 1C32h:0C Cycle Time Too Small)
-        # Off by default: SDO traffic while the bus is in OP is suspected of
-        # causing Omron error 83.03 (see docs/EtherCAT_Tuning.md)
+        # Off by default: read on demand (ETHERCAT_STATUS DRIVE=1) when
+        # debugging (see docs/EtherCAT_Tuning.md)
         self.drive_counter_interval = config.getfloat(
             'drive_counter_interval', 0., minval=0.)
         self.next_counter_time = 0.
