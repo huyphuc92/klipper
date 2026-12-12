@@ -187,6 +187,34 @@ Kv= 68.0Hz Kp= 14.2Hz: following error rms 0.3136mm ..., standstill torque rippl
 Recommended (1 level(s) below the first vibration): Kp=9.8Hz Kv=47.0Hz Ki=11.5Hz Tf=329.0Hz, inertia ratio 300%
 ```
 
+## Màn hình LCD (KlipperScreen): EtherCAT Tuning
+
+Panel `scripts/ethercat/klipperscreen/ethercat_tune.py` thêm nút
+**EtherCAT Tuning** vào menu **More** của KlipperScreen trên Fly C5:
+
+* Chọn trục X / Y / Z (servo `stepper_x/y/z`).
+* Thanh trượt: quãng chạy, tốc độ, gia tốc, Kv tối đa; công tắc "Ước lượng
+  quán tính" (`INERTIA`) và "Áp dụng kết quả" (`APPLY`).
+* Nút **Home** (`G28`), **Tune X** (bấm 2 lần trong 5 s mới chạy, trục phải
+  đã home), **Trạng thái** (`ETHERCAT_STATUS`), **Lưu vào drive** (bấm 2 lần:
+  `M84` rồi `ETHERCAT_SDO_SAVE`).
+* Ô log bên dưới hiện từng nấc gain và kết quả đề xuất. Trong lúc tune các
+  nút khác bị khoá; nút dừng khẩn cấp của KlipperScreen vẫn dùng được.
+
+Cài (trên board, sau khi đã cập nhật klipper_mcu và klippy theo PR này):
+
+```
+python3 scripts/ethercat/klipperscreen/install.py      # tự tìm ~/KlipperScreen
+sudo systemctl restart KlipperScreen
+```
+
+Script chép panel vào `KlipperScreen/panels/`, thêm dòng vào
+`.git/info/exclude` để cập nhật KlipperScreen không báo lỗi, và thêm mục
+menu vào `printer_data/config/KlipperScreen.conf` (giữa hai dòng đánh dấu
+`#~# ethercat_tune`). Gỡ: `install.py --revert`. Có thể chỉ định
+`--ks <thư mục KlipperScreen> --conf <KlipperScreen.conf>` nếu FlyOS đặt
+khác chỗ.
+
 ## Bảng object Omron 1S được dùng
 
 | Object | Tên (manual I586) | Giá trị trên drive (`od_full.csv`) | Kiểm chứng |
