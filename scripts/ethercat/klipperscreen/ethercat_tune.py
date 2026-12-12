@@ -27,6 +27,14 @@ PARAMS = [
     ("Kv tối đa (Hz)", "MAX_KV", 10, 180, 1, 150, 0),
 ]
 CONFIRM_TIMEOUT = 5
+# Tool bar background (dark steel blue, stands out from the black panel)
+TOOLBAR_CSS = b"""
+.ecat_toolbar {
+    background-color: #22344a;
+    border-radius: 10px;
+    padding: 4px;
+}
+"""
 # Console lines that end a running ETHERCAT_TUNE
 TUNE_END = ("Recommended", "No stable level", "ETHERCAT_TUNE aborted",
             "Unknown EtherCAT servo", "Home axis", "DISTANCE does not fit",
@@ -48,6 +56,11 @@ class Panel(ScreenPanel):
         # with the "buttons_slim" style so that everything fits on a 7"
         # 1024x600 (or 800x480) screen next to KlipperScreen's side bar.
         top = Gtk.Box(spacing=4, hexpand=True)
+        css = Gtk.CssProvider()
+        css.load_from_data(TOOLBAR_CSS)
+        top.get_style_context().add_provider(
+            css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        top.get_style_context().add_class("ecat_toolbar")
         self.axis_buttons = {}
         for axis in AXES:
             b = self._button(axis)
@@ -69,19 +82,26 @@ class Panel(ScreenPanel):
                   self.btn_save):
             top.pack_start(b, True, True, 0)
 
-        # Left: parameters (compact sliders, value on the right)
-        grid = Gtk.Grid(column_spacing=6, row_spacing=0, hexpand=True)
+        # Left: parameters as numeric fields (tap to type with the on
+        # screen keypad, or use the -/+ buttons)
+        grid = Gtk.Grid(column_spacing=6, row_spacing=4)
+        self.spins = {}
         for row, (name, key, lo, hi, step, default, digits) in enumerate(
                 PARAMS):
             lbl = Gtk.Label(label=name, halign=Gtk.Align.START)
             self.adj[key] = Gtk.Adjustment(value=default, lower=lo, upper=hi,
                                            step_increment=step,
                                            page_increment=step * 5)
-            scale = Gtk.Scale(adjustment=self.adj[key], digits=digits,
-                              hexpand=True, value_pos=Gtk.PositionType.RIGHT)
-            scale.connect("format-value", self._fmt_value, step)
+            spin = Gtk.SpinButton(adjustment=self.adj[key], digits=digits,
+                                  numeric=True, width_chars=6,
+                                  halign=Gtk.Align.START)
+            spin.set_input_purpose(Gtk.InputPurpose.DIGITS)
+            spin.connect("button-press-event", self._show_keypad)
+            spin.connect("touch-event", self._show_keypad)
+            spin.connect("activate", self._hide_keypad)
+            self.spins[key] = spin
             grid.attach(lbl, 0, row, 1, 1)
-            grid.attach(scale, 1, row, 1, 1)
+            grid.attach(spin, 1, row, 1, 1)
         row = len(PARAMS)
         self.inertia = Gtk.Switch(active=True, halign=Gtk.Align.START,
                                   valign=Gtk.Align.CENTER)
@@ -93,8 +113,9 @@ class Panel(ScreenPanel):
         grid.attach(Gtk.Label(label="Áp dụng kết quả",
                               halign=Gtk.Align.START), 0, row + 1, 1, 1)
         grid.attach(self.apply, 1, row + 1, 1, 1)
-        params = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        params = Gtk.ScrolledWindow(hexpand=False, vexpand=True)
         params.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        params.set_propagate_natural_width(True)
         params.add(grid)
 
         # Right: result + console
@@ -113,10 +134,10 @@ class Panel(ScreenPanel):
         right.pack_start(self.summary, False, False, 0)
         right.pack_start(self.sw, True, True, 0)
 
-        body = Gtk.Grid(column_homogeneous=True, column_spacing=8,
-                        vexpand=True)
-        body.attach(params, 0, 0, 1, 1)
-        body.attach(right, 1, 0, 1, 1)
+        # The log gets all the width the parameters do not need
+        body = Gtk.Box(spacing=10, vexpand=True)
+        body.pack_start(params, False, False, 0)
+        body.pack_start(right, True, True, 0)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.pack_start(top, False, False, 0)
@@ -129,9 +150,12 @@ class Panel(ScreenPanel):
         b.get_style_context().add_class("buttons_slim")
         return b
 
-    @staticmethod
-    def _fmt_value(scale, value, step):
-        return "%d" % (round(value / step) * step,)
+    def _show_keypad(self, widget, event=None):
+        self._screen.show_keyboard(widget, event)
+
+    def _hide_keypad(self, widget=None):
+        widget.update()
+        self._screen.remove_keyboard()
 
     # Helpers
     def _gcode(self, script):
@@ -213,6 +237,9 @@ class Panel(ScreenPanel):
                 "<b>Trục %s sẽ chạy qua lại. Bấm lần nữa để bắt đầu.</b>"
                 % (self.axis,))
             return
+        for spin in self.spins.values():
+            spin.update()   # take a value typed but not confirmed
+        self._screen.remove_keyboard()
         homed = self._printer.get_stat("toolhead", "homed_axes") or ""
         if self.axis.lower() not in homed:
             self.summary.set_markup("<b>Trục %s chưa home: bấm Home trước"
