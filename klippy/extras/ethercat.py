@@ -27,6 +27,25 @@ CIA402_STATES = [
     (0x4f, 0x0f, 'fault reaction active'), (0x4f, 0x08, 'fault'),
 ]
 
+# Status codes of ecat_sdo_result
+SDO_ST_OK, SDO_ST_PENDING, SDO_ST_ABORT, SDO_ST_BUSY, SDO_ST_NOBUS = (
+    0, 1, -1, -2, -3)
+SDO_ABORT_NAMES = {
+    0x05030000: 'toggle bit not changed', 0x05040000: 'timeout',
+    0x05040001: 'unknown command', 0x06010000: 'unsupported access',
+    0x06010001: 'write only object', 0x06010002: 'read only object',
+    0x06020000: 'object does not exist', 0x06040041: 'not PDO mappable',
+    0x06060000: 'hardware error', 0x06070010: 'data size mismatch',
+    0x06070012: 'data too long', 0x06070013: 'data too short',
+    0x06090011: 'subindex does not exist', 0x06090030: 'value out of range',
+    0x06090031: 'value too high', 0x06090032: 'value too low',
+    0x08000000: 'general error', 0x08000020: 'cannot store / transfer',
+    0x08000021: 'local control', 0x08000022: 'not allowed in this state',
+}
+
+class SDOError(Exception):
+    pass
+
 def gcd(a, b):
     while b:
         a, b = b, a % b
@@ -59,7 +78,7 @@ class MCU_EtherCATStepper(stepper.MCU_stepper):
         self._slave = slave
         self._counts_num = counts_num
         self._counts_den = counts_den
-        self._enable_cmd = self._query_cmd = None
+        self._enable_cmd = self._query_cmd = self._stats_cmd = None
         self._last_disable_time = 0.
         self._status = {}
         # Peaks (in counts / 0.1%) accumulated between take_peaks() calls
@@ -79,6 +98,11 @@ class MCU_EtherCATStepper(stepper.MCU_stepper):
             " error_code=%hu position=%i following_error=%i target=%i"
             " inputs=%u steps=%i torque=%hi ferr_peak=%u torque_peak=%hu",
             oid=oid)
+        self._stats_cmd = mcu.lookup_query_command(
+            "ecat_servo_stats oid=%c",
+            "ecat_servo_stats_result oid=%c count=%u ferr_mean=%i ferr_rms=%u"
+            " ferr_min=%i ferr_max=%i torque_mean=%i torque_rms=%u"
+            " torque_min=%hi torque_max=%hi", oid=oid)
     def setup_enable_line(self):
         from . import stepper_enable
         line = stepper_enable.StepperEnablePin(EtherCATEnable(self), 0)
@@ -133,6 +157,29 @@ class MCU_EtherCATStepper(stepper.MCU_stepper):
             'steps': params['steps'],
         }
         return self._status
+    def query_stats(self):
+        # Following error (mm) / torque (%) statistics over the cycles
+        # since the previous call (servo enabled only); starts a new window
+        with self._ecat.query_mutex:
+            p = self._stats_cmd.send([self.get_oid()])
+        cpm = self.get_counts_per_mm()
+        n = p['count']
+        tq_mean = p['torque_mean'] * 0.1
+        tq_rms = p['torque_rms'] * 0.1
+        return {
+            'count': n,
+            'ferr_mean': p['ferr_mean'] / cpm,
+            'ferr_rms': p['ferr_rms'] / cpm,
+            'ferr_min': p['ferr_min'] / cpm,
+            'ferr_max': p['ferr_max'] / cpm,
+            'ferr_peak': max(abs(p['ferr_min']), abs(p['ferr_max'])) / cpm,
+            'ferr_p2p': (p['ferr_max'] - p['ferr_min']) / cpm,
+            'torque_mean': tq_mean,
+            'torque_rms': tq_rms,
+            'torque_std': math.sqrt(max(0., tq_rms**2 - tq_mean**2)),
+            'torque_min': p['torque_min'] * 0.1,
+            'torque_max': p['torque_max'] * 0.1,
+        }
     def take_peaks(self, name):
         # Return and reset the peak |following error| (mm) and |torque| (%)
         # seen since the previous call with the same name
@@ -304,7 +351,10 @@ class PrinterEtherCAT:
         self.master_status = {}
         self.last_error = None
         self.query_master_cmd = None
+        self.sdo_request_cmd = self.sdo_query_cmd = None
         self.query_mutex = self.reactor.mutex()
+        self.sdo_mutex = self.reactor.mutex()
+        self.sdo_seq = 0
         # Register handlers
         printer.register_event_handler("klippy:mcu_identify",
                                        self._handle_mcu_identify)
@@ -325,6 +375,9 @@ class PrinterEtherCAT:
                                desc=self.cmd_ETHERCAT_SIM_FAULT_help)
         self._setup_mcu(config)
         self.logger = EtherCATLogger(config, self)
+        from . import ethercat_tune
+        self.sdo_commands = ethercat_tune.EtherCATSDOCommands(config, self)
+        self.tuner = ethercat_tune.EtherCATTuner(config, self)
     def _setup_mcu(self, config):
         import mcu
         try:
@@ -360,6 +413,13 @@ class PrinterEtherCAT:
             " dc_error_ns=%i")
         self.reset_stats_cmd = self.mcu.lookup_command(
             "ecat_master_reset_stats")
+        sdo_resp = ("ecat_sdo_result seq=%c status=%i value=%u size=%c"
+                    " abort=%u")
+        self.sdo_request_cmd = self.mcu.lookup_query_command(
+            "ecat_sdo_request seq=%c slave=%c write=%c index=%hu sub=%c"
+            " size=%c value=%u timeout_ms=%u", sdo_resp)
+        self.sdo_query_cmd = self.mcu.lookup_query_command(
+            "ecat_sdo_query seq=%c", sdo_resp)
     def setup_servo_stepper(self, config, units_in_radians=False):
         # Called from stepper.PrinterStepper() for [stepper_xxx] sections
         # that contain an "ethercat_servo" option.
@@ -386,6 +446,44 @@ class PrinterEtherCAT:
                                 invert_dir, units_in_radians)
         self.servos.append(s)
         return s
+    def lookup_servo(self, name):
+        for s in self.servos:
+            if s.get_name() == name:
+                return s
+        return None
+    def sdo_transfer(self, slave, index, sub, write=False, value=0, size=4,
+                     timeout=1.):
+        # Non-realtime CoE SDO access while the bus is running.  'slave' is
+        # 0 based.  Returns (value, size); raises SDOError on failure.
+        if self.mcu.is_fileoutput():
+            return 0, size
+        if self.sdo_request_cmd is None:
+            raise SDOError("EtherCAT mcu not ready")
+        with self.sdo_mutex:
+            self.sdo_seq = seq = (self.sdo_seq + 1) & 0xff
+            args = [seq, slave, 1 if write else 0, index, sub, size,
+                    value & 0xffffffff, int(timeout * 1000.)]
+            with self.query_mutex:
+                p = self.sdo_request_cmd.send(args)
+            end_time = self.reactor.monotonic() + timeout + 1.
+            while p['status'] == SDO_ST_PENDING:
+                if self.reactor.monotonic() > end_time:
+                    raise SDOError("SDO %04X:%02X slave %d: no answer"
+                                   % (index, sub, slave + 1))
+                self.reactor.pause(self.reactor.monotonic() + 0.005)
+                with self.query_mutex:
+                    p = self.sdo_query_cmd.send([seq])
+        st = p['status']
+        if st == SDO_ST_OK:
+            return p['value'], p['size']
+        if st == SDO_ST_ABORT:
+            raise SDOError("SDO %s %04X:%02X slave %d aborted: 0x%08X (%s)" % (
+                "write" if write else "read", index, sub, slave + 1,
+                p['abort'], SDO_ABORT_NAMES.get(p['abort'], 'unknown')))
+        if st == SDO_ST_NOBUS:
+            raise SDOError("SDO not possible: EtherCAT bus not running or"
+                           " no slave %d" % (slave + 1,))
+        raise SDOError("SDO busy (another transfer in progress)")
     def _handle_error(self, params):
         # Called from background thread
         code = params['code']

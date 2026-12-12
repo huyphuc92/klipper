@@ -114,7 +114,7 @@ def patch_file(path, edits, dry_run):
     print("  %s: %s" % (path, "ok (dry run)" if dry_run else "patched"))
     return True
 
-EXTRA_FILES = ['ethercat.py', 'ethercat_sim.py']
+EXTRA_FILES = ['ethercat.py', 'ethercat_sim.py', 'ethercat_tune.py']
 
 def revert(klippy):
     for rel in ['stepper.py', 'extras/stepper_enable.py']:

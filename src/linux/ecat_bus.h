@@ -55,6 +55,15 @@ struct ecat_bus_ops {
     // Check (non-realtime) that all slaves are still OPERATIONAL.
     // Returns 0 if ok.
     int (*check_state)(char *errbuf, int errlen);
+    // CoE SDO transfer of up to 4 bytes with one slave (0 based).  Not
+    // realtime: called from the management thread while the realtime
+    // thread keeps exchanging process data (SOEM serialises the frames
+    // internally).  For a read '*size' is the buffer size on entry and
+    // the object size on return.  Returns 0 on success, otherwise -1 and
+    // '*abort_code' holds the SDO abort code (0 if none, eg timeout).
+    int (*sdo)(int slave, int write, uint16_t index, uint8_t sub
+               , uint8_t *data, int *size, int timeout_us
+               , uint32_t *abort_code);
     // Return bus to INIT and close the socket.  Callers should first
     // disable the drives (see ecat_master.c) - stopping the frames while
     // a drive is enabled raises a drive error (Omron error 83).
@@ -67,6 +76,14 @@ extern const struct ecat_bus_ops ecat_bus_soem;
 // Simulator test hooks (only meaningful for ecat_bus_sim)
 void ecat_sim_inject_fault(int slave, uint16_t error_code);
 void ecat_sim_set_inputs(int slave, uint32_t digital_inputs);
+
+// SDO abort codes used by the backends (CiA 301)
+#define SDO_ABORT_TIMEOUT       0x05040000
+#define SDO_ABORT_NO_OBJECT     0x06020000
+#define SDO_ABORT_READ_ONLY     0x06010002
+#define SDO_ABORT_SIZE          0x06070010
+#define SDO_ABORT_RANGE         0x06090030
+#define SDO_ABORT_GENERAL       0x08000000
 
 // CiA 402 helpers (shared by klipper_mcu and the standalone test program)
 enum {

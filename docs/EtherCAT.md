@@ -186,6 +186,8 @@ Lệnh G-code:
 * `ETHERCAT_LOG [FILE=...]` / `ETHERCAT_LOG STOP=1`: ghi log CSV bằng tay
   (khi có `log_dir` thì mỗi lần in tự ghi một file).
 * `ETHERCAT_SIM_FAULT SLAVE=n CODE=0x7500`: giả lập lỗi ở servo giả lập.
+* `ETHERCAT_SDO_READ/WRITE/SAVE`, `ETHERCAT_TUNE AXIS=X`: đọc/ghi tham số
+  drive và tự chỉnh gain, xem [EtherCAT_Tuning.md](EtherCAT_Tuning.md).
 * `M84`/`SET_STEPPER_ENABLE` hoạt động như với stepper.
 
 Servo được tự bật trước khi homing (`auto_enable_on_home`). Lệnh

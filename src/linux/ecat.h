@@ -53,6 +53,19 @@ struct ecat_axis {
     atomic_int is_enabled;
     // Peak |following error| and |torque| while enabled (reset on query)
     atomic_uint ferr_peak, torque_peak;
+    // Window statistics of following error and torque for servo tuning.
+    // Written by the realtime thread under a sequence lock (stats_seq is
+    // odd while updating), read and restarted (stats_reset) by the
+    // ecat_servo_stats command.
+    atomic_uint stats_seq, stats_reset;
+    uint32_t rt_stats_reset;
+    struct ecat_axis_stats {
+        uint32_t count;
+        int64_t ferr_sum, torque_sum;
+        uint64_t ferr_sq, torque_sq;
+        int32_t ferr_min, ferr_max;
+        int16_t torque_min, torque_max;
+    } stats;
 };
 
 // ecat_master.c

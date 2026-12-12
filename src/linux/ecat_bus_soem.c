@@ -293,6 +293,34 @@ soem_check_state(char *errbuf, int errlen)
     return 0;
 }
 
+static int
+soem_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
+         , int *size, int timeout_us, uint32_t *abort_code)
+{
+    ecx_contextt *ctx = &Soem.ctx;
+    *abort_code = 0;
+    if (slave < 0 || slave >= Soem.slave_count)
+        return -1;
+    clear_errors();
+    int wkc;
+    if (write)
+        wkc = ecx_SDOwrite(ctx, slave + 1, index, sub, FALSE, *size, data
+                           , timeout_us);
+    else
+        wkc = ecx_SDOread(ctx, slave + 1, index, sub, FALSE, size, data
+                          , timeout_us);
+    // Fetch the abort code (if any) from the SOEM error list
+    ec_errort err;
+    while (ctx->ecaterror && ecx_poperror(ctx, &err))
+        if (err.Etype == EC_ERR_TYPE_SDO_ERROR && !*abort_code)
+            *abort_code = (uint32_t)err.AbortCode;
+    if (wkc > 0 && !*abort_code)
+        return 0;
+    if (!*abort_code)
+        *abort_code = SDO_ABORT_TIMEOUT;
+    return -1;
+}
+
 static void
 soem_close(void)
 {
@@ -311,5 +339,5 @@ const struct ecat_bus_ops ecat_bus_soem = {
     .name = "soem",
     .init = soem_init, .go_op = soem_go_op, .exchange = soem_exchange,
     .dc_time = soem_dc_time, .check_state = soem_check_state,
-    .close = soem_close,
+    .sdo = soem_sdo, .close = soem_close,
 };
