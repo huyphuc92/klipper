@@ -193,9 +193,9 @@ Panel `scripts/ethercat/klipperscreen/ethercat_tune.py` thêm nút
 **EtherCAT Tuning** vào menu **More** của KlipperScreen trên Fly C5:
 
 * Chọn trục X / Y / Z (servo `stepper_x/y/z`).
-* Thanh trượt: quãng chạy, tốc độ, gia tốc, Kv tối đa; công tắc "Ước lượng
+* Ô nhập số (chạm để gõ bằng bàn phím số, hoặc nút -/+): quãng chạy, tốc độ, gia tốc, Kv tối đa; công tắc "Ước lượng
   quán tính" (`INERTIA`) và "Áp dụng kết quả" (`APPLY`).
-* Nút **Home** (`G28`), **Tune X** (bấm 2 lần trong 5 s mới chạy, trục phải
+* Hàng nút trên cùng (nền xanh đậm): **Home** (`G28`), **Tune X** (bấm 2 lần trong 5 s mới chạy, trục phải
   đã home), **Trạng thái** (`ETHERCAT_STATUS`), **Lưu vào drive** (bấm 2 lần:
   `M84` rồi `ETHERCAT_SDO_SAVE`).
 * Ô log bên dưới hiện từng nấc gain và kết quả đề xuất. Trong lúc tune các
