@@ -81,6 +81,51 @@ ETHERCAT_SDO_SAVE  STEPPER=stepper_x
 Rồi tắt/bật nguồn drive và `FIRMWARE_RESTART`. Muốn trả lại: ghi `VALUE=1`
 cùng cách.
 
+## Giám sát khung trễ phía drive
+
+Mục tiêu: biết drive có lỡ khung nào không (tiền thân của lỗi 83.03) để
+canh tải hệ thống, không chỉ dựa vào độ trễ đo ở master.
+
+* **Bộ đếm của drive** `1C32h:0B` (SM-Event Missed: số lần dữ liệu đầu ra
+  không cập nhật kịp vì lỡ sự kiện SM) và `1C32h:0C` (Cycle Time Too Small:
+  drive chưa xử lý xong trước sự kiện kế tiếp). Klipper đọc bằng SDO mỗi
+  `drive_counter_interval` giây (mặc định 5, `0` = tắt) trong `[ethercat]`,
+  hiện ở `ETHERCAT_STATUS`, trong `printer.ethercat.drive_counters`, thành
+  cột trong file CSV và phần tóm tắt cuối mỗi file log (mức tăng trong lúc
+  in). Khi giá trị tăng, klippy.log có dòng cảnh báo.
+* `ETHERCAT_DIAG_HISTORY STEPPER=stepper_x [COUNT=10]`: đọc lịch sử chẩn
+  đoán `10F3h` (20 ô, sub 06h–19h, mỗi ô 30 byte theo ETG.1020: mã, loại
+  info/warning/error, TextID, thời điểm, tham số), từ mới tới cũ. Chỉ đọc,
+  không xác nhận (acknowledge) tin nào.
+* `ETHERCAT_ESC_COUNTERS STEPPER=stepper_x`: đọc thanh ghi bộ đếm lỗi của
+  chip EtherCAT trong drive: khung hỏng / lỗi RX / lỗi RX chuyển tiếp / mất
+  link theo từng cổng (`0300h`–`0313h`), và bộ đếm watchdog dữ liệu
+  quá trình `0442h`. Bộ đếm này tăng khi cáp, đầu nối hoặc nhiễu có vấn đề,
+  khác với trễ do CPU.
+* `ETHERCAT_SDO_READ`, `ETHERCAT_DIAG_HISTORY`, `ETHERCAT_ESC_COUNTERS` vẫn
+  chạy khi Klipper đã shutdown (ví dụ ngay sau lỗi 83.03), miễn là bus đã
+  lên OP trước đó.
+* Khi Klipper dừng hẳn, dùng `ecat_sdo --diag` (scripts/ethercat) để đọc
+  cùng các thông tin này.
+
+Thay đổi liên quan đến độ trễ: luồng `ecat-mgmt` trước đây gọi
+`ecx_readstate` mỗi 50 ms trên cùng card mạng với luồng realtime (dùng
+chung khoá tx/rx của SOEM). Giờ chỉ gọi mỗi 1 s: một slave rời OP đã làm
+sai working counter của khung chu kỳ và bị phát hiện sau 3 chu kỳ. Mỗi lần
+SDO cũng thêm vài khung mailbox; đặt `drive_counter_interval: 0` nếu muốn
+loại hẳn yếu tố này khi đo.
+
+Chưa xác minh trên drive thật:
+
+* Omron 1S có tăng `1C32h:0B` ở chế độ DC (SYNC0) hay chỉ ở chế độ SM.
+  Manual chỉ mô tả "số lần dữ liệu không cập nhật được vì lỡ sự kiện SM".
+  Cách thử: so với bộ đếm khung trễ phía master sau một lần in.
+* Bộ đếm có bị xoá khi bus chuyển trạng thái (`FIRMWARE_RESTART` đi qua
+  INIT → PRE-OP → SAFE-OP) không. Theo ETG.1020 thường bị xoá ở PRE-OP →
+  SAFE-OP, nên giá trị chỉ tính từ lần khởi động bus gần nhất.
+* Nội dung thực tế của `10F3h` trên 1S (bảng OD lúc dump có `10F3h:02 = 09`,
+  `:04 = 1`, tức đã có tin; mã/TextID cụ thể cần đối chiếu manual).
+
 ## Lớp 2: ETHERCAT_TUNE
 
 ```

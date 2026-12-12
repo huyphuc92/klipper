@@ -564,7 +564,11 @@ ecat_mgmt_thread(void *arg)
         ts.tv_nsec = 5000000;
         nanosleep(&ts, NULL);
         service_sdo();
-        if (++ticks < 10 || atomic_load(&Ecat.error))
+        // Slave state check (ecx_readstate) only once per second: it
+        // shares the network card (SOEM tx/rx locks) with the rt thread,
+        // and a slave leaving OP already shows up as a working counter
+        // error in the cyclic frame within WKC_ERROR_LIMIT cycles.
+        if (++ticks < 200 || atomic_load(&Ecat.error))
             continue;
         ticks = 0;
         if (Ecat.bus->check_state(err, sizeof(err)))
