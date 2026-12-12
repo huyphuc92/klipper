@@ -15,6 +15,7 @@
 // klipper_mcu -> EtherCAT path be tested before a servo is connected.
 
 #include <math.h> // exp
+#include <stdio.h> // snprintf
 #include <string.h> // memset
 #include "ecat_bus.h"
 
@@ -107,7 +108,24 @@ struct sim_slave {
 static struct {
     struct sim_slave slaves[ECAT_MAX_SLAVES];
     uint32_t cycle_ns;
+    int count;          // drives found by the last sim_init()
 } Sim;
+
+// Simulated drives that are switched off (bit per slave).  Kept across
+// sim_init() so that a "switched off" drive stays missing on retries.
+static volatile uint32_t sim_off_mask;
+
+// Drives are connected in a line: everything after the first drive that
+// is switched off is unreachable
+static int
+sim_reachable(void)
+{
+    int i;
+    for (i=0; i<ECAT_MAX_SLAVES; i++)
+        if (sim_off_mask & (1u << i))
+            break;
+    return i;
+}
 
 static int
 sim_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
@@ -129,7 +147,8 @@ sim_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
         for (j=0; j<SIM_OD_COUNT; j++)
             s->od[j] = s->od_saved[j] = sim_od_defs[j].value;
     }
-    return ECAT_MAX_SLAVES;
+    Sim.count = sim_reachable();
+    return Sim.count;
 }
 
 static int
@@ -314,6 +333,9 @@ static int
 sim_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in, int count)
 {
     int i;
+    if (sim_reachable() < Sim.count)
+        // A drive was switched off - frames no longer come back
+        return -1;
     for (i=0; i<count && i<ECAT_MAX_SLAVES; i++) {
         struct sim_slave *s = &Sim.slaves[i];
         sim_slave_cycle(s, &out[i]);
@@ -338,6 +360,11 @@ sim_dc_time(void)
 static int
 sim_check_state(char *errbuf, int errlen)
 {
+    int n = sim_reachable();
+    if (n < Sim.count) {
+        snprintf(errbuf, errlen, "simulated slave %d switched off", n);
+        return -1;
+    }
     return 0;
 }
 
@@ -493,6 +520,17 @@ ecat_sim_set_inputs(int slave, uint32_t digital_inputs)
 {
     if (slave >= 0 && slave < ECAT_MAX_SLAVES)
         Sim.slaves[slave].inputs = digital_inputs;
+}
+
+void
+ecat_sim_set_power(int slave, int on)
+{
+    if (slave < 0 || slave >= ECAT_MAX_SLAVES)
+        return;
+    if (on)
+        sim_off_mask &= ~(1u << slave);
+    else
+        sim_off_mask |= 1u << slave;
 }
 
 const struct ecat_bus_ops ecat_bus_sim = {

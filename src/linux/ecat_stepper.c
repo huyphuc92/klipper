@@ -83,6 +83,10 @@ command_queue_step(uint32_t *args)
         shutdown("Invalid count parameter");
     if (a->need_reset)
         return;
+    // klippy refuses to move servos while the bus is offline (drive not
+    // connected / not powered) - getting here means it was bypassed
+    if (!ecat_master_is_op())
+        shutdown("ecat: move on EtherCAT servo that is not connected");
     ring_push(a, args[1], args[2], args[3], EM_MOVE);
 }
 DECL_COMMAND(command_queue_step,

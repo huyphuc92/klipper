@@ -10,7 +10,12 @@
 //    (ecat_stepper.c).  A periodic timer polls the realtime thread for
 //    errors and turns them into a Klipper shutdown.
 //  - "ecat-mgmt" thread: brings the bus up (scan, PDO mapping, CSP mode,
-//    DC, SAFE-OP -> OP) and then exits.  Not realtime.
+//    DC, SAFE-OP -> OP) and then supervises it.  Not realtime.  When a
+//    drive is missing (not powered, cable unplugged) the bus is left
+//    "offline" and bringup is retried every few seconds: klippy stays
+//    ready, reports which servos are not connected and refuses to move
+//    them.  If the connection is lost while no servo is moving the bus
+//    also goes back to offline instead of shutting down.
 //  - "ecat-rt" thread: SCHED_FIFO, pinned to one CPU.  Every cycle it
 //    converts the queued step sequence into an absolute position for each
 //    drive (607Ah), runs the CiA 402 state machine and exchanges process
@@ -24,6 +29,7 @@
 #include <sched.h> // cpu_set_t
 #include <signal.h> // sigfillset
 #include <stdio.h> // snprintf
+#include <stdlib.h> // getenv
 #include <string.h> // memset
 #include <time.h> // clock_nanosleep
 #include <unistd.h> // _exit
@@ -37,7 +43,7 @@
 #include "internal.h" // NSECS
 
 enum {
-    BS_IDLE, BS_STARTING, BS_SAFEOP, BS_OP, BS_ERROR,
+    BS_IDLE, BS_STARTING, BS_SAFEOP, BS_OP, BS_ERROR, BS_OFFLINE,
 };
 
 enum {
@@ -52,6 +58,8 @@ enum {
 // Cycles of "disable operation" before "disable voltage" when stopping
 #define DISABLE_HOLD_CYCLES 50
 #define STOP_TIMEOUT_MS 500
+// Delay between two bringup attempts while drives are missing
+#define RETRY_INTERVAL_MS 3000
 
 static struct {
     // Configuration (written once by command thread before threads start)
@@ -76,6 +84,17 @@ static struct {
     int error_slave;
     uint32_t error_value;
     char error_msg[96];
+    // Bus offline (drives missing): reason (EE_xxx), drives found /
+    // needed, number of bringup attempts and message.  Written by the
+    // mgmt thread, read by the command thread under offline_lock.
+    pthread_mutex_t offline_lock;
+    int offline_code, offline_found, offline_needed;
+    uint32_t offline_tries;
+    char offline_msg[96];
+    // Connection lost while idle: set by the rt thread (EE_xxx), handled
+    // by the mgmt thread
+    atomic_int link_lost;
+    char lost_msg[96];
     // Statistics
     atomic_uint cycles, wkc_errors, max_latency_ns, last_latency_ns;
     atomic_int dc_error_ns;
@@ -127,6 +146,27 @@ ecat_set_error(int code, int slave, uint32_t value, const char *msg)
     snprintf(Ecat.error_msg, sizeof(Ecat.error_msg), "%s", msg ? msg : "");
     atomic_compare_exchange_strong(&Ecat.error, &expected, code);
     atomic_store(&Ecat.bus_state, BS_ERROR);
+}
+
+// Bus connection lost (frames lost / slave left OP).  While no servo is
+// moving this only takes the bus offline (the mgmt thread then retries
+// the bringup); during motion it is a shutdown.
+static int rt_idle;
+
+static void
+rt_link_lost(int code, uint32_t value, const char *msg)
+{
+    if (!rt_idle || atomic_load(&Ecat.mcu_shutdown)
+        || atomic_load(&Ecat.stopping)) {
+        ecat_set_error(code, 0, value, msg);
+        return;
+    }
+    if (atomic_load(&Ecat.link_lost) || atomic_load(&Ecat.error))
+        return;
+    snprintf(Ecat.lost_msg, sizeof(Ecat.lost_msg), "%s", msg ? msg : "");
+    // Stops enabling / moving the drives from the next cycle on
+    atomic_store(&Ecat.bus_state, BS_OFFLINE);
+    atomic_store(&Ecat.link_lost, code);
 }
 
 /****************************************************************
@@ -318,12 +358,13 @@ update_frame_timing(int64_t send_ns, int64_t exchange_ns, int64_t cycle_ns)
 #define STATE_CHECK_NS 1000000000LL
 #define REG_TIMEOUT_US 50000
 
+static struct ecat_mbx_req req;
+static int active;
+static uint32_t check_cycles;
+
 static void
 rt_service_mailbox(int64_t cycle_ns)
 {
-    static struct ecat_mbx_req req;
-    static int active;
-    static uint32_t check_cycles;
     if (!atomic_load(&Ecat.sdo_ready))
         return;
     if (!active && atomic_load_explicit(&Ecat.sdo_state, memory_order_acquire)
@@ -366,13 +407,13 @@ rt_service_mailbox(int64_t cycle_ns)
         return;
     }
     if (++check_cycles < STATE_CHECK_NS / cycle_ns || atomic_load(&Ecat.error)
-        || atomic_load(&Ecat.stopping))
+        || atomic_load(&Ecat.stopping) || atomic_load(&Ecat.link_lost))
         return;
     check_cycles = 0;
     char err[96];
     err[0] = '\0';
     if (Ecat.bus->check_state(err, sizeof(err)))
-        ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
+        rt_link_lost(EE_SLAVE_STATE, 0, err);
 }
 
 static void *
@@ -388,6 +429,11 @@ ecat_rt_thread(void *arg)
     uint32_t enable_timeout = ENABLE_TIMEOUT_NS / cycle_ns;
     int wkc_bad = 0, have_inputs = 0;
     uint32_t cycle = 0;
+    // Mailbox state of a previous run of this thread (bus reconnected)
+    memset(&req, 0, sizeof(req));
+    active = 0;
+    check_cycles = 0;
+    rt_idle = 0;
 
     struct timespec wake;
     clock_gettime(CLOCK_MONOTONIC, &wake);
@@ -419,7 +465,7 @@ ecat_rt_thread(void *arg)
         check_host_timeout(&now);
 
         // Compute outputs for every axis
-        int i, naxes = atomic_load(&Ecat.axis_count), all_off = 1;
+        int i, naxes = atomic_load(&Ecat.axis_count), all_off = 1, idle = 1;
         for (i=0; i<naxes; i++) {
             struct ecat_axis *a = Ecat.axes[i];
             int s = a->slave;
@@ -428,6 +474,9 @@ ecat_rt_thread(void *arg)
             int64_t prev_pos = a->step_pos;
             if (!in_shutdown)
                 axis_advance(a, clock, past_ticks);
+            if (a->active || atomic_load(&a->ring_head)
+                != atomic_load(&a->ring_tail))
+                idle = 0;
             if (!have_inputs) {
                 out[s].controlword = CW_DISABLE_VOLTAGE;
                 out[s].target_position = 0;
@@ -498,6 +547,7 @@ ecat_rt_thread(void *arg)
             atomic_store(&a->target_position, out[s].target_position);
         }
         atomic_store(&Ecat.drives_off, all_off && have_inputs);
+        rt_idle = idle;
 
         // Exchange process data
         struct timespec t_send, t_done;
@@ -510,7 +560,7 @@ ecat_rt_thread(void *arg)
         if (ret) {
             atomic_fetch_add(&Ecat.wkc_errors, 1);
             if (++wkc_bad >= WKC_ERROR_LIMIT && is_op)
-                ecat_set_error(EE_BUS_LOST, 0, wkc_bad, NULL);
+                rt_link_lost(EE_BUS_LOST, wkc_bad, "EtherCAT frames lost");
         } else {
             wkc_bad = 0;
             have_inputs = 1;
@@ -599,46 +649,161 @@ start_rt_thread(void)
     return ret;
 }
 
-static void *
-ecat_mgmt_thread(void *arg)
+static int
+mgmt_should_stop(void)
 {
-    char err[96];
-    err[0] = '\0';
-    int n = Ecat.bus->init(&Ecat.cfg, err, sizeof(err));
-    if (n <= 0) {
-        ecat_set_error(EE_BUS_INIT, 0, 0, err);
-        return NULL;
+    return (atomic_load(&Ecat.stopping) || atomic_load(&Ecat.exit_requested)
+            || atomic_load(&Ecat.mcu_shutdown) || atomic_load(&Ecat.error));
+}
+
+static void
+mgmt_sleep_ms(int ms)
+{
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000 };
+    for (; ms > 0 && !mgmt_should_stop(); ms -= 50)
+        nanosleep(&ts, NULL);
+}
+
+// Number of drives that must be on the bus (highest configured slave)
+static int
+needed_slaves(void)
+{
+    int i, naxes = atomic_load(&Ecat.axis_count), need = 0;
+    for (i=0; i<naxes; i++)
+        if (Ecat.axes[i]->slave + 1 > need)
+            need = Ecat.axes[i]->slave + 1;
+    return need;
+}
+
+// Stop the realtime thread and close the bus (bus offline)
+static void
+bus_teardown(void)
+{
+    atomic_store(&Ecat.sdo_ready, 0);
+    if (atomic_load(&Ecat.rt_running)) {
+        atomic_store(&Ecat.rt_running, 0);
+        pthread_join(Ecat.rt_thread, NULL);
     }
+    // Fail an SDO request that the rt thread did not finish
+    if (atomic_load(&Ecat.sdo_state) == SDO_PENDING) {
+        Ecat.sdo.status = SDO_ST_NOBUS;
+        Ecat.sdo.result_size = 0;
+        atomic_store_explicit(&Ecat.sdo_state, SDO_DONE
+                              , memory_order_release);
+    }
+    atomic_store(&Ecat.slave_count, 0);
+    if (atomic_load(&Ecat.bus_inited)) {
+        atomic_store(&Ecat.bus_inited, 0);
+        Ecat.bus->close();
+    }
+    // The host must enable the servos again once the bus is back
+    int i, naxes = atomic_load(&Ecat.axis_count);
+    for (i=0; i<naxes; i++)
+        atomic_store(&Ecat.axes[i]->enable_req, 0);
+}
+
+static void
+set_offline(int code, int found, int needed, const char *msg)
+{
+    pthread_mutex_lock(&Ecat.offline_lock);
+    int changed = (code != Ecat.offline_code || found != Ecat.offline_found
+                   || strcmp(msg, Ecat.offline_msg) != 0);
+    Ecat.offline_code = code;
+    Ecat.offline_found = found;
+    Ecat.offline_needed = needed;
+    Ecat.offline_tries++;
+    snprintf(Ecat.offline_msg, sizeof(Ecat.offline_msg), "%s", msg);
+    pthread_mutex_unlock(&Ecat.offline_lock);
+    atomic_store(&Ecat.bus_state, BS_OFFLINE);
+    if (changed)
+        fprintf(stderr, "ecat: bus offline (code %d, %d of %d drives): %s\n"
+                , code, found, needed, msg);
+}
+
+// Bring the bus up to OP.  Returns 0 on success, an EE_xxx code if the
+// bus is not usable (drives missing / not powered: retried later) or -1
+// on a fatal error (already reported with ecat_set_error()).
+static int
+bus_bringup(char *err, int errlen, int *found)
+{
+    *found = 0;
+    err[0] = '\0';
+    int n = Ecat.bus->init(&Ecat.cfg, err, errlen);
+    if (n <= 0) {
+        if (!err[0])
+            snprintf(err, errlen, "no EtherCAT slaves found");
+        return EE_BUS_INIT;
+    }
+    *found = n;
     atomic_store(&Ecat.slave_count, n);
     atomic_store(&Ecat.bus_inited, 1);
+    // Every configured axis needs its drive - don't run a partial bus
+    int need = needed_slaves();
+    if (n < need) {
+        snprintf(err, errlen, "only %d of %d drives found", n, need);
+        bus_teardown();
+        return EE_NO_SLAVE;
+    }
+    atomic_store(&Ecat.link_lost, 0);
     atomic_store(&Ecat.bus_state, BS_SAFEOP);
     if (start_rt_thread()) {
         ecat_set_error(EE_RT_SETUP, 0, 0, "pthread_create failed");
-        return NULL;
+        return -1;
     }
     // Let the DC loop settle before requesting OP
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000 };
     nanosleep(&ts, NULL);
-    if (Ecat.bus->go_op(err, sizeof(err))) {
-        ecat_set_error(EE_BUS_OP, 0, 0, err);
-        return NULL;
+    if (Ecat.bus->go_op(err, errlen)) {
+        bus_teardown();
+        return EE_BUS_OP;
     }
-    // Check that every configured axis has a drive
-    int i, naxes = atomic_load(&Ecat.axis_count);
-    for (i=0; i<naxes; i++) {
-        if (Ecat.axes[i]->slave >= n) {
-            ecat_set_error(EE_NO_SLAVE, Ecat.axes[i]->slave, n, NULL);
+    return 0;
+}
+
+static void *
+ecat_mgmt_thread(void *arg)
+{
+    char err[96];
+    for (;;) {
+        if (mgmt_should_stop())
             return NULL;
+        int found, need = needed_slaves();
+        int ret = bus_bringup(err, sizeof(err), &found);
+        if (ret < 0)
+            return NULL;
+        if (ret) {
+            set_offline(ret, found, need, err);
+            mgmt_sleep_ms(RETRY_INTERVAL_MS);
+            continue;
         }
+        atomic_store(&Ecat.bus_state, BS_OP);
+        fprintf(stderr, "ecat: bus OP with %d drives\n", found);
+        // From here on the realtime thread also serves SDO / register
+        // requests and checks the slave states (see rt_service_mailbox()):
+        // only that thread touches the network card.  SDO access stays
+        // available after an error (to read drive diagnostics) as long as
+        // the bus was brought up.
+        atomic_store(&Ecat.sdo_ready, 1);
+        // Supervise: go back to offline if the connection is lost while
+        // idle (the rt thread shuts down by itself during motion)
+        for (;;) {
+            if (atomic_load(&Ecat.stopping)
+                || atomic_load(&Ecat.exit_requested))
+                return NULL;
+            int lost = atomic_load_explicit(&Ecat.link_lost
+                                            , memory_order_acquire);
+            if (lost && !atomic_load(&Ecat.error)
+                && !atomic_load(&Ecat.mcu_shutdown))
+                break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000 };
+            nanosleep(&ts, NULL);
+        }
+        int lost = atomic_load(&Ecat.link_lost);
+        snprintf(err, sizeof(err), "connection lost: %.70s", Ecat.lost_msg);
+        bus_teardown();
+        set_offline(lost, 0, need, err);
+        mgmt_sleep_ms(RETRY_INTERVAL_MS);
     }
-    atomic_store(&Ecat.bus_state, BS_OP);
-    // From here on the realtime thread also serves SDO / register
-    // requests and checks the slave states (see rt_service_mailbox()):
-    // only that thread touches the network card.  SDO access stays
-    // available after an error (to read drive diagnostics) as long as the
-    // bus was brought up.
-    atomic_store(&Ecat.sdo_ready, 1);
-    return NULL;
 }
 
 /****************************************************************
@@ -666,9 +831,16 @@ hybrid_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
         return -1;
     }
     Ecat.real_count = n;
-    if (Ecat.sim_count)
-        ecat_bus_sim.init(cfg, errbuf, errlen);
-    return n + Ecat.sim_count;
+    if (!Ecat.sim_count)
+        return n;
+    // Simulated drives can be "switched off" (ecat_sim_power) to test
+    // the handling of missing drives
+    int sim = ecat_bus_sim.init(cfg, errbuf, errlen);
+    if (sim > Ecat.sim_count)
+        sim = Ecat.sim_count;
+    if (n + sim <= 0)
+        snprintf(errbuf, errlen, "no drives found (sim drives off)");
+    return n + sim;
 }
 
 static int
@@ -684,8 +856,8 @@ hybrid_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in
     int n = Ecat.real_count, ret = 0;
     if (Ecat.real)
         ret = Ecat.real->exchange(out, in, n);
-    if (count > n)
-        ecat_bus_sim.exchange(out + n, in + n, count - n);
+    if (count > n && ecat_bus_sim.exchange(out + n, in + n, count - n))
+        ret = -1;
     return ret;
 }
 
@@ -698,7 +870,9 @@ hybrid_dc_time(void)
 static int
 hybrid_check_state(char *errbuf, int errlen)
 {
-    return Ecat.real ? Ecat.real->check_state(errbuf, errlen) : 0;
+    if (Ecat.real && Ecat.real->check_state(errbuf, errlen))
+        return -1;
+    return Ecat.sim_count ? ecat_bus_sim.check_state(errbuf, errlen) : 0;
 }
 
 static int
@@ -847,6 +1021,17 @@ command_config_ecat_master(uint32_t *args)
     if (Ecat.sim_count > ECAT_MAX_SLAVES)
         shutdown("ecat: too many simulated slaves");
     Ecat.bus = &hybrid_bus;
+    pthread_mutex_init(&Ecat.offline_lock, NULL);
+    // Testing: start with some simulated drives switched off
+    // (ECAT_SIM_OFF=<bit mask of simulated slaves>)
+    const char *off = getenv("ECAT_SIM_OFF");
+    if (off && Ecat.sim_count) {
+        uint32_t mask = strtoul(off, NULL, 0);
+        int i;
+        for (i=0; i<ECAT_MAX_SLAVES; i++)
+            if (mask & (1u << i))
+                ecat_sim_set_power(i, 0);
+    }
     Ecat.configured = 1;
     // Stop the drives cleanly on "systemctl stop" (SIGTERM)
     struct sigaction act = { .sa_handler = ecat_sigterm };
@@ -893,6 +1078,30 @@ command_ecat_master_query(uint32_t *args)
 }
 DECL_COMMAND_FLAGS(command_ecat_master_query, HF_IN_SHUTDOWN,
                    "ecat_master_query");
+
+// Why the bus is offline (state BS_OFFLINE): drives found / needed
+void
+command_ecat_master_offline_query(uint32_t *args)
+{
+    char msg[48];
+    pthread_mutex_lock(&Ecat.offline_lock);
+    int code = Ecat.offline_code, found = Ecat.offline_found;
+    int needed = Ecat.offline_needed;
+    uint32_t tries = Ecat.offline_tries;
+    snprintf(msg, sizeof(msg), "%.47s", Ecat.offline_msg);
+    pthread_mutex_unlock(&Ecat.offline_lock);
+    sendf("ecat_master_offline code=%c found=%c needed=%c tries=%u msg=%*s"
+          , code, found, needed, tries, (uint8_t)strlen(msg), msg);
+}
+DECL_COMMAND_FLAGS(command_ecat_master_offline_query, HF_IN_SHUTDOWN,
+                   "ecat_master_offline_query");
+
+// The servos may only move while the bus is OP
+int
+ecat_master_is_op(void)
+{
+    return atomic_load(&Ecat.bus_state) == BS_OP;
+}
 
 void
 command_ecat_master_timing_query(uint32_t *args)
@@ -1034,6 +1243,17 @@ command_ecat_sim_inputs(uint32_t *args)
     ecat_sim_set_inputs(s, args[1]);
 }
 DECL_COMMAND(command_ecat_sim_inputs, "ecat_sim_inputs slave=%c inputs=%u");
+
+// Simulate switching a drive off / on (test of missing drive handling)
+void
+command_ecat_sim_power(uint32_t *args)
+{
+    int s = (int)args[0] - Ecat.real_count;
+    if (!Ecat.sim_count || s < 0)
+        shutdown("ecat_sim_power: slave is not simulated");
+    ecat_sim_set_power(s, args[1]);
+}
+DECL_COMMAND(command_ecat_sim_power, "ecat_sim_power slave=%c on=%c");
 
 // Report errors from the realtime/mgmt threads as a Klipper shutdown
 void

@@ -48,8 +48,10 @@ klippy (host)  --queue_step-->  klipper_mcu "ecat"  --EtherCAT 1 ms-->  servo
   (SIGTERM) và khi mất liên lạc với klippy. Sau đó bus mới về INIT, nên
   không còn lỗi 83 do dừng khung đột ngột.
 * Khi bật servo, vị trí đích được đặt bằng vị trí thực của servo (không
-  nhảy). Mọi lỗi (mất khung, servo báo lỗi, di chuyển khi servo chưa bật,
-  ...) làm `klipper_mcu` shutdown; luồng thời gian thực cho servo Quick stop.
+  nhảy). Lỗi khi servo đang chạy (mất khung, servo báo lỗi, di chuyển khi
+  servo chưa bật, ...) làm `klipper_mcu` shutdown; luồng thời gian thực cho
+  servo Quick stop. Riêng việc chưa kết nối được servo (xem mục "Servo chưa
+  kết nối / chưa cấp nguồn") chỉ là cảnh báo.
 
 ## Cài lên Fly C5
 
@@ -257,6 +259,40 @@ Jog trên màn hình Fly C5 (KlipperScreen): bấm **Home** (Home All) trước,
 sau đó màn **Move** jog được X (servo thật), Y và Z (giả lập) như máy in
 thường. Các macro `SERVO_ON`, `SERVO_OFF`, `SERVO_STATUS`, `JOG_X` hiện ở
 màn **Macros**. `SERVO_OFF` (M84) tắt servo; muốn jog lại thì `G28` lại.
+
+## Servo chưa kết nối / chưa cấp nguồn
+
+Servo chưa cấp nguồn, đứt cáp EtherCAT hoặc bus không lên được OP **không
+làm Klipper shutdown** nữa:
+
+* Klipper vẫn ở trạng thái Ready. Bus ở trạng thái `offline` và
+  `klipper_mcu` tự thử kết nối lại mỗi 3 giây. Khi đủ servo, bus tự lên OP
+  và có thông báo `EtherCAT: all servo drives connected`.
+* Cảnh báo nêu rõ trục nào chưa kết nối, ví dụ
+  `EtherCAT servo not connected: stepper_z (drive 3), extruder (drive 4).
+  Check drive power and EtherCAT cable (only 2 of 4 drives found)`.
+  Các servo nối thành chuỗi, nên một servo mất nguồn thì mọi servo phía sau
+  nó cũng không thấy được: servo đầu tiên trong danh sách là chỗ cần kiểm
+  tra trước. Cảnh báo hiện ở console (dòng `!!`, KlipperScreen hiện popup)
+  và trong mục cảnh báo của Mainsail / Fluidd (`configfile.warnings`), tự
+  mất khi servo đã kết nối. `ETHERCAT_STATUS` cũng in ra lý do.
+* Trong lúc chưa kết nối: `G28`, `ETHERCAT_ENABLE`/`SERVO_ON` và việc bắt
+  đầu / tiếp tục in (`SDCARD_PRINT_FILE`, `M24`, nút In của Mainsail /
+  KlipperScreen) đều bị từ chối với cảnh báo trên. Vẫn xem được danh sách
+  file. Chỉ khi lệnh di chuyển vượt qua được các kiểm tra này (ví dụ
+  `FORCE_MOVE`) thì `klipper_mcu` mới shutdown
+  (`ecat: move on EtherCAT servo that is not connected`).
+* Mất kết nối khi **không có trục nào đang chạy** (máy đứng yên, kể cả
+  servo đang giữ): servo được tắt, bus về `offline`, Klipper chạy `M84`
+  (mất trạng thái home) và cảnh báo như trên. Cấp nguồn lại thì tự kết nối,
+  chỉ cần `G28` lại.
+* Mất kết nối khi **đang chạy / đang in** vẫn là shutdown như trước.
+* `get_status` của `[ethercat]` có thêm `connected`, `missing_servos`,
+  `offline` (lý do, số servo tìm thấy / cần) và `warning`.
+
+Thử bằng giả lập: `ETHERCAT_SIM_POWER SLAVE=3 ON=0` tắt nguồn servo giả lập
+số 3 (`ON=1` bật lại). Biến môi trường `ECAT_SIM_OFF=0x4` khi chạy
+`klipper_mcu` để khởi động với servo giả lập số 3 đã tắt.
 
 ## Lỗi 83.03 (Communications Synchronization Error)
 

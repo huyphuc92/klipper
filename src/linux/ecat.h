@@ -71,6 +71,7 @@ struct ecat_axis {
 // ecat_master.c
 int ecat_register_axis(struct ecat_axis *a);
 int ecat_master_is_configured(void);
+int ecat_master_is_op(void);
 void ecat_prepare_exit(void);
 
 // timer.c
