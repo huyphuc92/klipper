@@ -271,6 +271,21 @@ tới ~800 µs. Cách xử lý đã thử:
   (giá trị chỉ có hiệu lực sau khi drive khởi động lại). Trả về mặc định:
   `--write 1`.
 
+## Kinh nghiệm vận hành trên Fly C5
+
+* **Không đọc/ghi đĩa nặng trên board khi bus EtherCAT đang chạy**, nhất là
+  khi đang in: nén file (tar/gzip), `git clone/pull`, build firmware,
+  chép file lớn. Ngày 12/12/2026, nén một file sao lưu 72 MB và git clone
+  trên board (máy đứng yên, chu kỳ 1 ms) làm luồng realtime trễ tới 12,7 ms
+  (468 khung trễ, 13 khung liên tiếp), Klipper báo "frames lost" và
+  shutdown, drive ghi lỗi FF83 (mất đồng bộ) vào `10F3h`. Nguyên nhân gốc
+  (I/O eMMC hay page fault của luồng realtime) chưa rõ.
+* Cách làm an toàn: dừng `klipper` và `klipper-ecat-mcu` trước khi build,
+  sao lưu hay cập nhật; hoặc làm các việc đó trên máy khác rồi chỉ chép
+  binary/file nhỏ lên board.
+* Sau sự cố, `ETHERCAT_DIAG_HISTORY` và `ETHERCAT_ESC_COUNTERS` cho biết
+  drive đã thấy gì (xem [EtherCAT_Tuning.md](EtherCAT_Tuning.md)).
+
 ## Vì sao không dùng "chân ảo"
 
 Có thể khai báo chân ảo (`step_pin: ecat:ecat0_step`) để không phải sửa

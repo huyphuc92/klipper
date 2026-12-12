@@ -44,18 +44,33 @@ class Panel(ScreenPanel):
         self.adj = {}
         self.result = None
 
-        # Axis selection
-        axis_box = Gtk.Box(spacing=5, hexpand=True)
+        # Top row: axis selection + actions.  Buttons without icons and
+        # with the "buttons_slim" style so that everything fits on a 7"
+        # 1024x600 (or 800x480) screen next to KlipperScreen's side bar.
+        top = Gtk.Box(spacing=4, hexpand=True)
         self.axis_buttons = {}
         for axis in AXES:
-            b = self._gtk.Button(None, axis, None, lines=1)
+            b = self._button(axis)
             b.connect("clicked", self.select_axis, axis)
-            axis_box.pack_start(b, True, True, 0)
+            top.pack_start(b, True, True, 0)
             self.axis_buttons[axis] = b
         self._mark_axis()
+        top.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL),
+                       False, False, 4)
+        self.btn_home = self._button("Home", "color1")
+        self.btn_home.connect("clicked", self.home)
+        self.btn_tune = self._button("Tune X", "color3")
+        self.btn_tune.connect("clicked", self.start_tune)
+        self.btn_status = self._button("Trạng thái", "color2")
+        self.btn_status.connect("clicked", self.status)
+        self.btn_save = self._button("Lưu drive", "color4")
+        self.btn_save.connect("clicked", self.save)
+        for b in (self.btn_home, self.btn_tune, self.btn_status,
+                  self.btn_save):
+            top.pack_start(b, True, True, 0)
 
-        # Parameters
-        grid = Gtk.Grid(column_spacing=5, row_spacing=2, hexpand=True)
+        # Left: parameters (compact sliders, value on the right)
+        grid = Gtk.Grid(column_spacing=6, row_spacing=0, hexpand=True)
         for row, (name, key, lo, hi, step, default, digits) in enumerate(
                 PARAMS):
             lbl = Gtk.Label(label=name, halign=Gtk.Align.START)
@@ -63,55 +78,60 @@ class Panel(ScreenPanel):
                                            step_increment=step,
                                            page_increment=step * 5)
             scale = Gtk.Scale(adjustment=self.adj[key], digits=digits,
-                              hexpand=True, has_origin=True)
-            scale.get_style_context().add_class("option_slider")
+                              hexpand=True, value_pos=Gtk.PositionType.RIGHT)
+            scale.connect("format-value", self._fmt_value, step)
             grid.attach(lbl, 0, row, 1, 1)
             grid.attach(scale, 1, row, 1, 1)
         row = len(PARAMS)
-        self.inertia = Gtk.Switch(active=True, halign=Gtk.Align.START)
-        self.apply = Gtk.Switch(active=True, halign=Gtk.Align.START)
-        opt = Gtk.Box(spacing=10)
-        opt.pack_start(Gtk.Label(label="Ước lượng quán tính"), False, False, 0)
-        opt.pack_start(self.inertia, False, False, 0)
-        opt.pack_start(Gtk.Label(label="Áp dụng kết quả"), False, False, 0)
-        opt.pack_start(self.apply, False, False, 0)
-        grid.attach(opt, 0, row, 2, 1)
+        self.inertia = Gtk.Switch(active=True, halign=Gtk.Align.START,
+                                  valign=Gtk.Align.CENTER)
+        self.apply = Gtk.Switch(active=True, halign=Gtk.Align.START,
+                                valign=Gtk.Align.CENTER)
+        grid.attach(Gtk.Label(label="Ước lượng quán tính",
+                              halign=Gtk.Align.START), 0, row, 1, 1)
+        grid.attach(self.inertia, 1, row, 1, 1)
+        grid.attach(Gtk.Label(label="Áp dụng kết quả",
+                              halign=Gtk.Align.START), 0, row + 1, 1, 1)
+        grid.attach(self.apply, 1, row + 1, 1, 1)
+        params = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        params.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        params.add(grid)
 
-        # Actions
-        self.btn_home = self._gtk.Button("home", "Home", "color1", lines=1)
-        self.btn_home.connect("clicked", self.home)
-        self.btn_tune = self._gtk.Button("resume", "Tune X", "color3",
-                                         lines=1)
-        self.btn_tune.connect("clicked", self.start_tune)
-        self.btn_status = self._gtk.Button("info", "Trạng thái", "color2",
-                                           lines=1)
-        self.btn_status.connect("clicked", self.status)
-        self.btn_save = self._gtk.Button("sd", "Lưu vào drive", "color4",
-                                         lines=1)
-        self.btn_save.connect("clicked", self.save)
-        actions = Gtk.Box(spacing=5, hexpand=True)
-        for b in (self.btn_home, self.btn_tune, self.btn_status,
-                  self.btn_save):
-            actions.pack_start(b, True, True, 0)
-
-        # Result / console
+        # Right: result + console
         self.summary = Gtk.Label(halign=Gtk.Align.START, wrap=True,
-                                 ellipsize=Pango.EllipsizeMode.END)
+                                 xalign=0)
+        self.summary.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.summary.set_markup("<b>Chọn trục, Home, rồi bấm Tune</b>")
         self.tb = Gtk.TextBuffer()
         tv = Gtk.TextView(buffer=self.tb, editable=False,
-                          cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD)
+                          cursor_visible=False,
+                          wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.sw = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.sw.add(tv)
         tv.connect("size-allocate", self._scroll_end)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        right.pack_start(self.summary, False, False, 0)
+        right.pack_start(self.sw, True, True, 0)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.pack_start(axis_box, False, False, 0)
-        box.pack_start(grid, False, False, 0)
-        box.pack_start(actions, False, False, 0)
-        box.pack_start(self.summary, False, False, 0)
-        box.pack_start(self.sw, True, True, 0)
+        body = Gtk.Grid(column_homogeneous=True, column_spacing=8,
+                        vexpand=True)
+        body.attach(params, 0, 0, 1, 1)
+        body.attach(right, 1, 0, 1, 1)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.pack_start(top, False, False, 0)
+        box.pack_start(body, True, True, 0)
         self.content.add(box)
+
+    def _button(self, label, style=None):
+        b = self._gtk.Button(None, label, style, lines=1)
+        b.set_vexpand(False)
+        b.get_style_context().add_class("buttons_slim")
+        return b
+
+    @staticmethod
+    def _fmt_value(scale, value, step):
+        return "%d" % (round(value / step) * step,)
 
     # Helpers
     def _gcode(self, script):
@@ -210,7 +230,7 @@ class Panel(ScreenPanel):
 
     def save(self, widget):
         if self._need_confirm(widget, "Bấm lần nữa: lưu " + self.axis,
-                              "Lưu vào drive"):
+                              "Lưu drive"):
             self.summary.set_markup(
                 "<b>Tắt servo %s (M84) và lưu tham số vào drive. Bấm lần nữa"
                 " để lưu.</b>" % (self.axis,))
