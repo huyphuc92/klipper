@@ -77,6 +77,12 @@ static struct {
     // Statistics
     atomic_uint cycles, wkc_errors, max_latency_ns, last_latency_ns;
     atomic_int dc_error_ns;
+    // Frame timing: a frame is "late" when it is sent after the drives'
+    // next SYNC0 event (cycle - ECAT_DC_SYNC_OFFSET_NS after the planned
+    // send time).  The drive then misses one set of outputs; it tolerates
+    // a few in a row (Omron 1S: 2200h) before raising error 83.03.
+    atomic_uint over_half, over_3q, late_frames, late_run, late_run_max;
+    atomic_uint max_send_ns, max_exchange_ns;
     // Command thread polling
     struct timer poll_timer;
 } Ecat;
@@ -220,6 +226,37 @@ check_host_timeout(const struct timespec *now)
         ecat_set_error(EE_HOST_TIMEOUT, 0, 0, NULL);
 }
 
+static void
+atomic_max(atomic_uint *v, uint32_t val)
+{
+    if (val > atomic_load(v))
+        atomic_store(v, val);
+}
+
+// Track how close each frame came to missing the drives' SYNC0 deadline
+static void
+update_frame_timing(int64_t send_ns, int64_t exchange_ns, int64_t cycle_ns)
+{
+    if (send_ns < 0)
+        send_ns = 0;
+    if (exchange_ns < 0)
+        exchange_ns = 0;
+    atomic_max(&Ecat.max_send_ns, send_ns);
+    atomic_max(&Ecat.max_exchange_ns, exchange_ns);
+    if (send_ns > cycle_ns / 2)
+        atomic_fetch_add(&Ecat.over_half, 1);
+    if (send_ns > cycle_ns * 3 / 4)
+        atomic_fetch_add(&Ecat.over_3q, 1);
+    if (send_ns >= cycle_ns - ECAT_DC_SYNC_OFFSET_NS) {
+        atomic_fetch_add(&Ecat.late_frames, 1);
+        uint32_t run = atomic_load(&Ecat.late_run) + 1;
+        atomic_store(&Ecat.late_run, run);
+        atomic_max(&Ecat.late_run_max, run);
+    } else {
+        atomic_store(&Ecat.late_run, 0);
+    }
+}
+
 static void *
 ecat_rt_thread(void *arg)
 {
@@ -345,7 +382,13 @@ ecat_rt_thread(void *arg)
         atomic_store(&Ecat.drives_off, all_off && have_inputs);
 
         // Exchange process data
+        struct timespec t_send, t_done;
+        clock_gettime(CLOCK_MONOTONIC, &t_send);
         int ret = Ecat.bus->exchange(out, in, nslaves);
+        clock_gettime(CLOCK_MONOTONIC, &t_done);
+        if (cycle > 100)
+            update_frame_timing(ts_diff_ns(&t_send, &wake)
+                                , ts_diff_ns(&t_done, &t_send), cycle_ns);
         if (ret) {
             atomic_fetch_add(&Ecat.wkc_errors, 1);
             if (++wkc_bad >= WKC_ERROR_LIMIT && is_op)
@@ -722,10 +765,30 @@ DECL_COMMAND_FLAGS(command_ecat_master_query, HF_IN_SHUTDOWN,
                    "ecat_master_query");
 
 void
+command_ecat_master_timing_query(uint32_t *args)
+{
+    sendf("ecat_master_timing over_half=%u over_3q=%u late=%u late_run_max=%u"
+          " max_send_us=%u max_exchange_us=%u deadline_us=%u"
+          , atomic_load(&Ecat.over_half), atomic_load(&Ecat.over_3q)
+          , atomic_load(&Ecat.late_frames), atomic_load(&Ecat.late_run_max)
+          , atomic_load(&Ecat.max_send_ns) / 1000
+          , atomic_load(&Ecat.max_exchange_ns) / 1000
+          , (Ecat.cfg.cycle_ns - ECAT_DC_SYNC_OFFSET_NS) / 1000);
+}
+DECL_COMMAND_FLAGS(command_ecat_master_timing_query, HF_IN_SHUTDOWN,
+                   "ecat_master_timing_query");
+
+void
 command_ecat_master_reset_stats(uint32_t *args)
 {
     atomic_store(&Ecat.max_latency_ns, 0);
     atomic_store(&Ecat.wkc_errors, 0);
+    atomic_store(&Ecat.over_half, 0);
+    atomic_store(&Ecat.over_3q, 0);
+    atomic_store(&Ecat.late_frames, 0);
+    atomic_store(&Ecat.late_run_max, 0);
+    atomic_store(&Ecat.max_send_ns, 0);
+    atomic_store(&Ecat.max_exchange_ns, 0);
 }
 DECL_COMMAND_FLAGS(command_ecat_master_reset_stats, HF_IN_SHUTDOWN,
                    "ecat_master_reset_stats");

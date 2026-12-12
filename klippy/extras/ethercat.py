@@ -196,7 +196,8 @@ class EtherCATLogger:
             cols += ['%s_state' % n, '%s_following_error_mm' % n,
                      '%s_ferr_peak_mm' % n, '%s_torque_pct' % n,
                      '%s_torque_peak_pct' % n]
-        cols += ['latency_max_us', 'lost_frames']
+        cols += ['latency_max_us', 'lost_frames', 'late_frames',
+                 'late_run_max', 'max_send_us', 'send_over_3q']
         self.fd.write(','.join(cols) + '\n')
         for srv in self.ecat.servos:
             srv.take_peaks('log')
@@ -213,6 +214,10 @@ class EtherCATLogger:
             if pk is not None:
                 summary.append("%s max following error %.4fmm max torque"
                                " %.1f%%" % (srv.get_name(), pk[0], pk[1]))
+        timing = self.ecat.timing_summary()
+        if timing:
+            summary.append("latency max %dus, %s" % (
+                self.ecat.master_status.get('max_latency_us', 0), timing))
         msg = "EtherCAT log %s (%d rows, %.0fs)\n%s" % (
             self.filename, self.rows,
             self.reactor.monotonic() - self.start_time, "\n".join(summary))
@@ -225,6 +230,8 @@ class EtherCATLogger:
             if state == 'printing' and self.fd is None:
                 base = os.path.splitext(os.path.basename(fname))[0] or 'print'
                 stamp = time.strftime("%Y%m%d_%H%M%S")
+                # Latency / late frame statistics per print
+                self.ecat.reset_stats()
                 self._start_file(os.path.join(
                     self.log_dir, "ecat_%s_%s.csv" % (stamp, base)), True)
                 gcode.respond_info("EtherCAT log: %s" % (self.filename,))
@@ -247,6 +254,8 @@ class EtherCATLogger:
                         '%.5f' % pk[0], '%.1f' % st['torque'],
                         '%.1f' % pk[1]]
             row += [str(ms['max_latency_us']), str(ms['wkc_errors'])]
+            row += [str(ms.get(k, '')) for k in (
+                'late_frames', 'late_run_max', 'max_send_us', 'send_over_3q')]
             self.fd.write(','.join(row) + '\n')
             self.rows += 1
         except Exception:
@@ -304,7 +313,14 @@ class PrinterEtherCAT:
         self.master_status = {}
         self.last_error = None
         self.query_master_cmd = None
+        self.query_timing_cmd = None
         self.query_mutex = self.reactor.mutex()
+        # Warn on the console when frames miss the drives' SYNC0 deadline.
+        # The drive itself only faults after several late frames in a row
+        # (Omron 1S: object 2200h + 1), so this is an early warning.
+        self.late_warn = config.getboolean('late_frame_warning', True)
+        self.late_warned = 0
+        self.late_warn_time = 0.
         # Register handlers
         printer.register_event_handler("klippy:mcu_identify",
                                        self._handle_mcu_identify)
@@ -360,6 +376,13 @@ class PrinterEtherCAT:
             " dc_error_ns=%i")
         self.reset_stats_cmd = self.mcu.lookup_command(
             "ecat_master_reset_stats")
+        # Frame timing statistics (older EtherCAT klipper_mcu builds lack it)
+        if self.mcu.try_lookup_command("ecat_master_timing_query") is not None:
+            self.query_timing_cmd = self.mcu.lookup_query_command(
+                "ecat_master_timing_query",
+                "ecat_master_timing over_half=%u over_3q=%u late=%u"
+                " late_run_max=%u max_send_us=%u max_exchange_us=%u"
+                " deadline_us=%u")
     def setup_servo_stepper(self, config, units_in_radians=False):
         # Called from stepper.PrinterStepper() for [stepper_xxx] sections
         # that contain an "ethercat_servo" option.
@@ -422,7 +445,47 @@ class PrinterEtherCAT:
             'wkc_errors': params['wkc_errors'],
             'dc_error_ns': params['dc_error_ns'],
         }
+        if self.query_timing_cmd is not None:
+            with self.query_mutex:
+                t = self.query_timing_cmd.send()
+            self.master_status.update({
+                'send_over_half': t['over_half'],
+                'send_over_3q': t['over_3q'],
+                'late_frames': t['late'],
+                'late_run_max': t['late_run_max'],
+                'max_send_us': t['max_send_us'],
+                'max_exchange_us': t['max_exchange_us'],
+                'deadline_us': t['deadline_us'],
+            })
         return params['state']
+    def timing_summary(self):
+        m = self.master_status
+        if 'late_frames' not in m:
+            return None
+        return ("frame timing: send max=%dus (deadline %dus) exchange max=%dus"
+                " >50%%=%d >75%%=%d late=%d longest late run=%d" % (
+                    m['max_send_us'], m['deadline_us'], m['max_exchange_us'],
+                    m['send_over_half'], m['send_over_3q'], m['late_frames'],
+                    m['late_run_max']))
+    def reset_stats(self):
+        self.reset_stats_cmd.send()
+        self.late_warned = 0
+    def _check_late_frames(self, eventtime):
+        late = self.master_status.get('late_frames')
+        if not self.late_warn or late is None or late <= self.late_warned:
+            return
+        if eventtime < self.late_warn_time + 10.:
+            return
+        msg = ("EtherCAT warning: %d late frame(s) since last check (total %d,"
+               " longest run %d, max send %dus / deadline %dus)" % (
+                   late - self.late_warned, late,
+                   self.master_status['late_run_max'],
+                   self.master_status['max_send_us'],
+                   self.master_status['deadline_us']))
+        self.late_warned = late
+        self.late_warn_time = eventtime
+        logging.warning(msg)
+        self.printer.lookup_object('gcode').respond_info(msg)
     def _handle_connect(self):
         if self.mcu.is_fileoutput():
             return
@@ -453,6 +516,7 @@ class PrinterEtherCAT:
             self._query_master()
             for s in self.servos:
                 s.query_status()
+            self._check_late_frames(eventtime)
         except Exception:
             logging.exception("EtherCAT status query failed")
             return eventtime + 5.
@@ -496,6 +560,9 @@ class PrinterEtherCAT:
                  % (self.interface, m['state'], m['slaves'], m['realtime'],
                     m['cycles'], m['max_latency_us'], m['last_latency_us'],
                     m['wkc_errors'], m['dc_error_ns'])]
+        timing = self.timing_summary()
+        if timing:
+            lines.append(timing)
         for s in self.servos:
             st = s.query_status()
             lines.append(
@@ -531,7 +598,7 @@ class PrinterEtherCAT:
         gcmd.respond_info("EtherCAT servos enabled")
     cmd_ETHERCAT_RESET_STATS_help = "Reset EtherCAT latency statistics"
     def cmd_ETHERCAT_RESET_STATS(self, gcmd):
-        self.reset_stats_cmd.send()
+        self.reset_stats()
     cmd_ETHERCAT_SIM_FAULT_help = "Inject a fault in a simulated servo"
     def cmd_ETHERCAT_SIM_FAULT(self, gcmd):
         if self.interface != 'sim' and not self.sim_slaves:
