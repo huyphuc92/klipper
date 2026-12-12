@@ -43,6 +43,8 @@ SDO_ABORT_NAMES = {
     0x08000021: 'local control', 0x08000022: 'not allowed in this state',
 }
 
+SDO_MAX = 32    # largest SDO upload / register read (ECAT_SDO_MAX)
+
 class SDOError(Exception):
     pass
 
@@ -244,11 +246,22 @@ class EtherCATLogger:
                      '%s_ferr_peak_mm' % n, '%s_torque_pct' % n,
                      '%s_torque_peak_pct' % n]
         cols += ['latency_max_us', 'lost_frames']
+        for srv in self.ecat.servos:
+            cols += ['%s_sm_event_missed' % srv.get_name(),
+                     '%s_cycle_time_too_small' % srv.get_name()]
         self.fd.write(','.join(cols) + '\n')
         for srv in self.ecat.servos:
             srv.take_peaks('log')
             srv.take_peaks('session')
+        self.start_counters = self._counter_snapshot()
         logging.info("EtherCAT log started: %s", filename)
+    def _counter_snapshot(self):
+        # Cached values only (also used from the shutdown handler)
+        snap = {'wkc_errors': self.ecat.master_status.get('wkc_errors')}
+        for name, dc in self.ecat.drive_counters.items():
+            for k in ('sm_event_missed', 'cycle_time_too_small'):
+                snap[name + ':' + k] = dc.get(k)
+        return snap
     def _stop_file(self):
         if self.fd is None:
             return None
@@ -260,6 +273,15 @@ class EtherCATLogger:
             if pk is not None:
                 summary.append("%s max following error %.4fmm max torque"
                                " %.1f%%" % (srv.get_name(), pk[0], pk[1]))
+        # Late / missed frames during this log (eg, one print)
+        end = self._counter_snapshot()
+        start = getattr(self, 'start_counters', {})
+        deltas = []
+        for k in sorted(end):
+            if end[k] is not None and start.get(k) is not None:
+                deltas.append("%s=%d" % (k, end[k] - start[k]))
+        if deltas:
+            summary.append("counters during log: " + " ".join(deltas))
         msg = "EtherCAT log %s (%d rows, %.0fs)\n%s" % (
             self.filename, self.rows,
             self.reactor.monotonic() - self.start_time, "\n".join(summary))
@@ -294,6 +316,10 @@ class EtherCATLogger:
                         '%.5f' % pk[0], '%.1f' % st['torque'],
                         '%.1f' % pk[1]]
             row += [str(ms['max_latency_us']), str(ms['wkc_errors'])]
+            for srv in self.ecat.servos:
+                dc = self.ecat.drive_counters.get(srv.get_name(), {})
+                row += [str(dc.get('sm_event_missed', '')),
+                        str(dc.get('cycle_time_too_small', ''))]
             self.fd.write(','.join(row) + '\n')
             self.rows += 1
         except Exception:
@@ -346,6 +372,12 @@ class PrinterEtherCAT:
         # Extra simulated servos appended after the real slaves (handy to
         # run a full printer config with only one real drive)
         self.sim_slaves = config.getint('sim_slaves', 0, minval=0, maxval=7)
+        # Period of the SDO read of the drives' own missed frame counters
+        # (1C32h:0B SM-Event Missed, 1C32h:0C Cycle Time Too Small)
+        self.drive_counter_interval = config.getfloat(
+            'drive_counter_interval', 5., minval=0.)
+        self.next_counter_time = 0.
+        self.drive_counters = {}
         self.config_section = config
         self.servos = []
         self.master_status = {}
@@ -414,12 +446,14 @@ class PrinterEtherCAT:
         self.reset_stats_cmd = self.mcu.lookup_command(
             "ecat_master_reset_stats")
         sdo_resp = ("ecat_sdo_result seq=%c status=%i value=%u size=%c"
-                    " abort=%u")
+                    " abort=%u data=%*s")
         self.sdo_request_cmd = self.mcu.lookup_query_command(
             "ecat_sdo_request seq=%c slave=%c write=%c index=%hu sub=%c"
             " size=%c value=%u timeout_ms=%u", sdo_resp)
         self.sdo_query_cmd = self.mcu.lookup_query_command(
             "ecat_sdo_query seq=%c", sdo_resp)
+        self.reg_request_cmd = self.mcu.lookup_query_command(
+            "ecat_reg_request seq=%c slave=%c addr=%hu size=%c", sdo_resp)
     def setup_servo_stepper(self, config, units_in_radians=False):
         # Called from stepper.PrinterStepper() for [stepper_xxx] sections
         # that contain an "ethercat_servo" option.
@@ -451,39 +485,65 @@ class PrinterEtherCAT:
             if s.get_name() == name:
                 return s
         return None
+    def _mailbox(self, what, slave, send_first, timeout):
+        # Run one request through the mcu's non-realtime mailbox channel
+        # and wait for the result
+        if self.sdo_request_cmd is None:
+            raise SDOError("EtherCAT mcu not ready")
+        with self.sdo_mutex:
+            self.sdo_seq = seq = (self.sdo_seq + 1) & 0xff
+            with self.query_mutex:
+                p = send_first(seq)
+            end_time = self.reactor.monotonic() + timeout + 1.
+            while p['status'] == SDO_ST_PENDING:
+                if self.reactor.monotonic() > end_time:
+                    raise SDOError("%s slave %d: no answer" % (what,
+                                                              slave + 1))
+                self.reactor.pause(self.reactor.monotonic() + 0.005)
+                with self.query_mutex:
+                    p = self.sdo_query_cmd.send([seq])
+        st = p['status']
+        if st == SDO_ST_OK:
+            return p
+        if st == SDO_ST_ABORT:
+            raise SDOError("%s slave %d aborted: 0x%08X (%s)" % (
+                what, slave + 1, p['abort'],
+                SDO_ABORT_NAMES.get(p['abort'], 'unknown')))
+        if st == SDO_ST_NOBUS:
+            raise SDOError("%s not possible: EtherCAT bus not running or"
+                           " no slave %d" % (what, slave + 1))
+        raise SDOError("%s: busy (another transfer in progress)" % (what,))
     def sdo_transfer(self, slave, index, sub, write=False, value=0, size=4,
                      timeout=1.):
         # Non-realtime CoE SDO access while the bus is running.  'slave' is
         # 0 based.  Returns (value, size); raises SDOError on failure.
         if self.mcu.is_fileoutput():
             return 0, size
-        if self.sdo_request_cmd is None:
-            raise SDOError("EtherCAT mcu not ready")
-        with self.sdo_mutex:
-            self.sdo_seq = seq = (self.sdo_seq + 1) & 0xff
-            args = [seq, slave, 1 if write else 0, index, sub, size,
-                    value & 0xffffffff, int(timeout * 1000.)]
-            with self.query_mutex:
-                p = self.sdo_request_cmd.send(args)
-            end_time = self.reactor.monotonic() + timeout + 1.
-            while p['status'] == SDO_ST_PENDING:
-                if self.reactor.monotonic() > end_time:
-                    raise SDOError("SDO %04X:%02X slave %d: no answer"
-                                   % (index, sub, slave + 1))
-                self.reactor.pause(self.reactor.monotonic() + 0.005)
-                with self.query_mutex:
-                    p = self.sdo_query_cmd.send([seq])
-        st = p['status']
-        if st == SDO_ST_OK:
-            return p['value'], p['size']
-        if st == SDO_ST_ABORT:
-            raise SDOError("SDO %s %04X:%02X slave %d aborted: 0x%08X (%s)" % (
-                "write" if write else "read", index, sub, slave + 1,
-                p['abort'], SDO_ABORT_NAMES.get(p['abort'], 'unknown')))
-        if st == SDO_ST_NOBUS:
-            raise SDOError("SDO not possible: EtherCAT bus not running or"
-                           " no slave %d" % (slave + 1,))
-        raise SDOError("SDO busy (another transfer in progress)")
+        what = "SDO %s %04X:%02X" % ("write" if write else "read", index, sub)
+        rsize = size if write else SDO_MAX
+        p = self._mailbox(what, slave, lambda seq: self.sdo_request_cmd.send(
+            [seq, slave, 1 if write else 0, index, sub, rsize,
+             value & 0xffffffff, int(timeout * 1000.)]), timeout)
+        if write:
+            return value, size
+        return p['value'], p['size']
+    def sdo_read_bytes(self, slave, index, sub, timeout=1.):
+        # SDO upload of up to SDO_MAX bytes, returned as a bytearray
+        if self.mcu.is_fileoutput():
+            return bytearray()
+        what = "SDO read %04X:%02X" % (index, sub)
+        p = self._mailbox(what, slave, lambda seq: self.sdo_request_cmd.send(
+            [seq, slave, 0, index, sub, SDO_MAX, 0, int(timeout * 1000.)]),
+            timeout)
+        return bytearray(p['data'])[:p['size']]
+    def esc_read(self, slave, addr, size):
+        # Read ESC registers of a slave (eg, 0300h error counters)
+        if self.mcu.is_fileoutput():
+            return bytearray(size)
+        what = "register read %04Xh" % (addr,)
+        p = self._mailbox(what, slave, lambda seq: self.reg_request_cmd.send(
+            [seq, slave, addr, size]), 1.)
+        return bytearray(p['data'])[:p['size']]
     def _handle_error(self, params):
         # Called from background thread
         code = params['code']
@@ -554,7 +614,36 @@ class PrinterEtherCAT:
         except Exception:
             logging.exception("EtherCAT status query failed")
             return eventtime + 5.
+        if (self.drive_counter_interval
+            and eventtime >= self.next_counter_time):
+            self.next_counter_time = eventtime + self.drive_counter_interval
+            self.read_drive_counters()
         return eventtime + 1.
+    def read_drive_counters(self):
+        # Missed frame counters kept by the drives themselves
+        for s in self.servos:
+            name = s.get_name()
+            old = self.drive_counters.get(name, {})
+            if old.get('unsupported'):
+                continue
+            res = {}
+            try:
+                for key, sub in (('sm_event_missed', 0x0B),
+                                 ('cycle_time_too_small', 0x0C)):
+                    res[key] = self.sdo_transfer(s.get_slave(), 0x1C32,
+                                                 sub)[0]
+            except SDOError as e:
+                if 'does not exist' in str(e):
+                    res = {'unsupported': True}
+                else:
+                    logging.info("EtherCAT drive counters %s: %s", name, e)
+                    continue
+            self.drive_counters[name] = res
+            for key in ('sm_event_missed', 'cycle_time_too_small'):
+                if key in res and key in old and res[key] != old[key]:
+                    logging.warning("EtherCAT %s: drive counter %s %d -> %d",
+                                    name, key, old[key], res[key])
+        return self.drive_counters
     def _servo_names(self, names=None):
         servos = self.servos
         if names is not None:
@@ -579,6 +668,7 @@ class PrinterEtherCAT:
     def get_status(self, eventtime):
         servos = {s.get_name(): s.get_last_status() for s in self.servos}
         return {'master': self.master_status, 'servos': servos,
+                'drive_counters': self.drive_counters,
                 'last_error': self.last_error}
     cmd_ETHERCAT_STATUS_help = "Report EtherCAT master and servo status"
     def cmd_ETHERCAT_STATUS(self, gcmd):
@@ -594,6 +684,8 @@ class PrinterEtherCAT:
                  % (self.interface, m['state'], m['slaves'], m['realtime'],
                     m['cycles'], m['max_latency_us'], m['last_latency_us'],
                     m['wkc_errors'], m['dc_error_ns'])]
+        if self.drive_counter_interval:
+            self.read_drive_counters()
         for s in self.servos:
             st = s.query_status()
             lines.append(
@@ -604,6 +696,12 @@ class PrinterEtherCAT:
                     st['statusword'], st['error_code'], st['position'],
                     st['following_error'], st['following_error_mm'],
                     st['torque'], st['digital_inputs']))
+            dc = self.drive_counters.get(s.get_name(), {})
+            if 'sm_event_missed' in dc:
+                lines.append(
+                    "  drive counters: SM-Event Missed (1C32h:0B)=%d Cycle"
+                    " Time Too Small (1C32h:0C)=%d" % (
+                        dc['sm_event_missed'], dc['cycle_time_too_small']))
         if self.last_error:
             lines.append("Last error: %s" % (self.last_error,))
         gcmd.respond_info("\n".join(lines))

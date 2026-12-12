@@ -13,6 +13,8 @@
 #include <stdint.h> // uint16_t
 
 #define ECAT_MAX_SLAVES 8
+// Largest SDO upload / register read handled (10F3h messages are 30 bytes)
+#define ECAT_SDO_MAX 32
 
 // Process data written to each CiA 402 drive every cycle (RxPDO)
 struct ecat_pdo_out {
@@ -55,7 +57,8 @@ struct ecat_bus_ops {
     // Check (non-realtime) that all slaves are still OPERATIONAL.
     // Returns 0 if ok.
     int (*check_state)(char *errbuf, int errlen);
-    // CoE SDO transfer of up to 4 bytes with one slave (0 based).  Not
+    // CoE SDO transfer with one slave (0 based): writes of up to 4 bytes,
+    // reads of up to ECAT_SDO_MAX bytes.  Not
     // realtime: called from the management thread while the realtime
     // thread keeps exchanging process data (SOEM serialises the frames
     // internally).  For a read '*size' is the buffer size on entry and
@@ -64,6 +67,9 @@ struct ecat_bus_ops {
     int (*sdo)(int slave, int write, uint16_t index, uint8_t sub
                , uint8_t *data, int *size, int timeout_us
                , uint32_t *abort_code);
+    // Read 'size' bytes of ESC registers (eg, 0300h error counters) of
+    // one slave.  Same threading rules as sdo().  Returns 0 on success.
+    int (*reg_read)(int slave, uint16_t addr, uint8_t *data, int size);
     // Return bus to INIT and close the socket.  Callers should first
     // disable the drives (see ecat_master.c) - stopping the frames while
     // a drive is enabled raises a drive error (Omron error 83).

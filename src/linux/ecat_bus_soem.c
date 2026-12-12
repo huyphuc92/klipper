@@ -321,6 +321,17 @@ soem_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
     return -1;
 }
 
+static int
+soem_reg_read(int slave, uint16_t addr, uint8_t *data, int size)
+{
+    if (slave < 0 || slave >= Soem.slave_count)
+        return -1;
+    uint16_t configadr = Soem.ctx.slavelist[slave + 1].configadr;
+    int wkc = ecx_FPRD(&Soem.ctx.port, configadr, addr, size, data
+                       , EC_TIMEOUTRET);
+    return wkc > 0 ? 0 : -1;
+}
+
 static void
 soem_close(void)
 {
@@ -339,5 +350,5 @@ const struct ecat_bus_ops ecat_bus_soem = {
     .name = "soem",
     .init = soem_init, .go_op = soem_go_op, .exchange = soem_exchange,
     .dc_time = soem_dc_time, .check_state = soem_check_state,
-    .sdo = soem_sdo, .close = soem_close,
+    .sdo = soem_sdo, .reg_read = soem_reg_read, .close = soem_close,
 };

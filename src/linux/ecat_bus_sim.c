@@ -70,6 +70,8 @@ static const struct sim_od_def sim_od_defs[] = {
     { 0x3B80, 0x06, 4, 0, 1, 0, 2 },
     { 0x3B80, 0xFF, 4, OF_RO, 0, 0, 0 },
     { 0x6060, 0x00, 1, 0, 8, -128, 127 },
+    { 0x1C32, 0x0B, 2, OF_RO, 0, 0, 0 },                // SM-Event Missed
+    { 0x1C32, 0x0C, 2, OF_RO, 0, 0, 0 },                // Cycle Time Too Small
 };
 #define SIM_OD_COUNT (sizeof(sim_od_defs) / sizeof(sim_od_defs[0]))
 
@@ -97,6 +99,7 @@ struct sim_slave {
     uint32_t delay;
     int64_t max_step;
     int16_t torque;
+    uint16_t last_fault;
     volatile uint16_t inject_error;
     volatile uint32_t inputs;
 };
@@ -140,6 +143,7 @@ sim_fault(struct sim_slave *s, uint16_t code)
 {
     s->statusword = SW_FAULT;
     s->error_code = code;
+    s->last_fault = code;
 }
 
 static int32_t
@@ -197,8 +201,9 @@ sim_plant_cycle(struct sim_slave *s, int32_t target, int64_t step)
     s->smooth = (int32_t)((uint32_t)s->smooth + (uint32_t)whole);
     // Stability margin (> 1 means unstable)
     double m = kv_eff / SIM_KV_LIMIT;
-    if (kp / (kv_eff > 0.1 ? kv_eff : 0.1) > m)
-        m = kp / (kv_eff > 0.1 ? kv_eff : 0.1);
+    double kp_m = kp / (1.5 * (kv_eff > 0.1 ? kv_eff : 0.1));
+    if (kp_m > m)
+        m = kp_m;
     if (3. * kv / tf > m)
         m = 3. * kv / tf;
     double ripple = 0., tq_ripple = 0.;
@@ -336,6 +341,48 @@ sim_check_state(char *errbuf, int errlen)
     return 0;
 }
 
+// Diagnosis history (10F3h): 20 message slots, one message stored in
+// sub 06h describing the last simulated fault (ETG.1020 layout)
+static int
+sim_diag_history(struct sim_slave *s, uint8_t sub, uint8_t *data, int *size
+                 , uint32_t *abort_code)
+{
+    uint8_t msg[30];
+    memset(msg, 0, sizeof(msg));
+    int len = 1;
+    uint32_t v = 0;
+    switch (sub) {
+    case 0x00: v = 0x19; break;
+    case 0x01: v = 20; break;                           // max messages
+    case 0x02: v = s->last_fault ? 0x06 : 0x00; break;  // newest message
+    case 0x03: v = 0; break;
+    case 0x04: v = s->last_fault ? 1 : 0; break;
+    case 0x05: v = 0x20; len = 2; break;
+    default:
+        if (sub < 0x06 || sub > 0x19) {
+            *abort_code = 0x06090011;
+            return -1;
+        }
+        if (sub == 0x06 && s->last_fault) {
+            uint32_t code = 0xE0000000 | s->last_fault;
+            memcpy(&msg[0], &code, 4);
+            msg[4] = 0x02;                              // error
+            memcpy(&msg[6], &s->last_fault, 2);         // text id
+        }
+        len = sizeof(msg);
+    }
+    if (*size < len) {
+        *abort_code = SDO_ABORT_SIZE;
+        return -1;
+    }
+    if (len == sizeof(msg))
+        memcpy(data, msg, len);
+    else
+        memcpy(data, &v, len);
+    *size = len;
+    return 0;
+}
+
 static int
 sim_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
         , int *size, int timeout_us, uint32_t *abort_code)
@@ -346,6 +393,8 @@ sim_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
         return -1;
     }
     struct sim_slave *s = &Sim.slaves[slave];
+    if (index == 0x10F3 && !write)
+        return sim_diag_history(s, sub, data, size, abort_code);
     int j;
     for (j=0; j<SIM_OD_COUNT; j++)
         if (sim_od_defs[j].index == index && sim_od_defs[j].sub == sub)
@@ -402,6 +451,16 @@ sim_sdo(int slave, int write, uint16_t index, uint8_t sub, uint8_t *data
     return 0;
 }
 
+// Simulated ESC registers: all error counters stay at zero
+static int
+sim_reg_read(int slave, uint16_t addr, uint8_t *data, int size)
+{
+    if (slave < 0 || slave >= ECAT_MAX_SLAVES)
+        return -1;
+    memset(data, 0, size);
+    return 0;
+}
+
 static void
 sim_close(void)
 {
@@ -425,5 +484,5 @@ const struct ecat_bus_ops ecat_bus_sim = {
     .name = "sim",
     .init = sim_init, .go_op = sim_go_op, .exchange = sim_exchange,
     .dc_time = sim_dc_time, .check_state = sim_check_state,
-    .sdo = sim_sdo, .close = sim_close,
+    .sdo = sim_sdo, .reg_read = sim_reg_read, .close = sim_close,
 };

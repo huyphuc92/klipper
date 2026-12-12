@@ -75,12 +75,20 @@ class EtherCATSDOCommands:
         self.ecat = ecat
         self.printer = printer = config.get_printer()
         gcode = printer.lookup_object('gcode')
+        # Read only commands also work after a shutdown (diagnostics)
         gcode.register_command("ETHERCAT_SDO_READ", self.cmd_SDO_READ,
+                               when_not_ready=True,
                                desc=self.cmd_SDO_READ_help)
         gcode.register_command("ETHERCAT_SDO_WRITE", self.cmd_SDO_WRITE,
                                desc=self.cmd_SDO_WRITE_help)
         gcode.register_command("ETHERCAT_SDO_SAVE", self.cmd_SDO_SAVE,
                                desc=self.cmd_SDO_SAVE_help)
+        gcode.register_command("ETHERCAT_DIAG_HISTORY",
+                               self.cmd_DIAG_HISTORY, when_not_ready=True,
+                               desc=self.cmd_DIAG_HISTORY_help)
+        gcode.register_command("ETHERCAT_ESC_COUNTERS",
+                               self.cmd_ESC_COUNTERS, when_not_ready=True,
+                               desc=self.cmd_ESC_COUNTERS_help)
     def get_slave(self, gcmd):
         name = gcmd.get('STEPPER', None)
         if name is not None:
@@ -173,6 +181,79 @@ class EtherCATSDOCommands:
         logging.info("EtherCAT: parameters of slave %d stored", slave + 1)
         gcmd.respond_info("slave %d: parameters stored (1010h:01 = save)"
                           % (slave + 1,))
+    cmd_DIAG_HISTORY_help = "Show the drive's diagnosis history (10F3h)"
+    def cmd_DIAG_HISTORY(self, gcmd):
+        slave, servo = self.get_slave(gcmd)
+        count = gcmd.get_int('COUNT', 10, minval=1, maxval=50)
+        rd = lambda sub: self._sdo(gcmd, self.read, slave, 0x10F3, sub)[0]
+        max_msgs = rd(0x01)
+        newest = rd(0x02)
+        acked = rd(0x03)
+        avail = rd(0x04)
+        lines = ["slave %d diagnosis history (10F3h): max messages=%d newest"
+                 " sub=%02X acknowledged sub=%02X new messages=%d"
+                 % (slave + 1, max_msgs, newest, acked, avail)]
+        if not 6 <= newest < 6 + max_msgs:
+            lines.append("no messages")
+            gcmd.respond_info("\n".join(lines))
+            return
+        from .ethercat import SDOError
+        sub = newest
+        shown = 0
+        for i in range(min(count, max_msgs)):
+            try:
+                data = self.ecat.sdo_read_bytes(slave, 0x10F3, sub)
+            except SDOError as e:
+                lines.append("  %02X: %s" % (sub, e))
+                break
+            if any(data):
+                lines.append("  %02X: %s" % (sub, format_diag_message(data)))
+                shown += 1
+            sub = sub - 1 if sub > 6 else 6 + max_msgs - 1
+        if not shown:
+            lines.append("  (all messages empty)")
+        gcmd.respond_info("\n".join(lines))
+    cmd_ESC_COUNTERS_help = "Show the EtherCAT chip error counters of a slave"
+    def cmd_ESC_COUNTERS(self, gcmd):
+        slave, servo = self.get_slave(gcmd)
+        regs = self._sdo(gcmd, self.ecat.esc_read, slave, 0x0300, 0x14)
+        wd = self._sdo(gcmd, self.ecat.esc_read, slave, 0x0440, 4)
+        gcmd.respond_info(format_esc_counters(slave, regs, wd))
+
+
+def format_diag_message(data):
+    # ETG.1020 diagnosis message: DiagCode (U32), Flags (U16), TextID
+    # (U16), TimeStamp (U64, ns), parameters
+    if len(data) < 16:
+        return "short message: " + ''.join('%02x' % (b,) for b in data)
+    le = lambda b: sum(v << (8 * i) for i, v in enumerate(b))
+    code, flags, text_id, ts = (le(data[0:4]), le(data[4:6]), le(data[6:8]),
+                                le(data[8:16]))
+    kind = {0: 'info', 1: 'warning', 2: 'error'}.get(flags & 0xf, 'type%d'
+                                                     % (flags & 0xf,))
+    params = ''.join('%02x' % (b,) for b in data[16:])
+    return ("%s code=0x%08X text_id=0x%04X time=%.3fs flags=0x%04X"
+            " params=%s" % (kind, code, text_id, ts * 1e-9, flags, params))
+
+ESC_PORTS = 4
+def format_esc_counters(slave, regs, wd):
+    # ESC registers 0300h-0313h and 0440h-0443h (ETG.1000.4 / ET1100):
+    # 0300h+2p invalid frame, 0301h+2p RX error, 0308h+p forwarded RX
+    # error, 030Ch processing unit error, 030Dh PDI error, 0310h+p lost
+    # link; 0442h process data watchdog counter, 0443h PDI watchdog counter
+    lines = ["slave %d ESC error counters (read only, cleared by the drive"
+             " at power up):" % (slave + 1,)]
+    for p in range(ESC_PORTS):
+        lines.append("  port %d: invalid frames=%d rx errors=%d forwarded rx"
+                     " errors=%d lost link=%d" % (
+                         p, regs[2 * p], regs[2 * p + 1], regs[8 + p],
+                         regs[16 + p]))
+    lines.append("  processing unit errors=%d PDI errors=%d" % (
+        regs[0x0C], regs[0x0D]))
+    lines.append("  watchdog: process data counter=%d PDI counter=%d"
+                 " (status 0440h=0x%04x)" % (wd[2], wd[3],
+                                             wd[0] | (wd[1] << 8)))
+    return "\n".join(lines)
 
 
 ######################################################################
