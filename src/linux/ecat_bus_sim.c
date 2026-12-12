@@ -9,8 +9,8 @@
 // store parameters - indexes of the Omron 1S series) and a toy position
 // loop whose tracking and stability depend on those gains (see
 // sim_plant_cycle()).  The plant is only meant to exercise
-// ETHERCAT_SDO_* and ETHERCAT_TUNE, not to predict real tuning results.  It raises a fault, like a real
-// drive would, if the commanded position jumps too far in one cycle or if
+// ETHERCAT_SDO_* and ETHERCAT_TUNE, not to predict real tuning results.
+// It raises a fault, like a real drive would, if the commanded position jumps too far in one cycle or if
 // the following error becomes too large.  This lets the whole Klipper ->
 // klipper_mcu -> EtherCAT path be tested before a servo is connected.
 
@@ -88,7 +88,10 @@ enum {
 struct sim_slave {
     uint16_t statusword, error_code, last_cw;
     int32_t actual, last_target;
-    double actual_f;
+    // Position without vibration ripple (wrapping 32 bit counter) and
+    // its sub-count part
+    int32_t smooth;
+    double actual_frac;
     int32_t od[SIM_OD_COUNT], od_saved[SIM_OD_COUNT];
     double inertia_est, osc_phase, last_vel;
     uint32_t delay;
@@ -115,7 +118,8 @@ sim_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
         s->statusword = SW_SOD;
         // Give each simulated drive a different multi-turn position
         s->actual = s->last_target = SIM_INITIAL_POSITION + i * 1000000;
-        s->actual_f = s->actual;
+        s->actual_frac = 0.;
+        s->smooth = s->actual;
         s->max_step = (int64_t)SIM_MAX_RPM * SIM_COUNTS_PER_REV
                       / 60. / cycles_per_sec;
         int j;
@@ -181,8 +185,16 @@ sim_plant_cycle(struct sim_slave *s, int32_t target, int64_t step)
     double alpha = 1. - exp(-2. * M_PI * kp_eff * dt);
     if (alpha < 0.0005)
         alpha = 0.0005;
-    double pred = s->actual_f + vff * step;
-    s->actual_f = pred + alpha * (double)(int32_t)(target - (int32_t)pred);
+    // Positions are 32 bit counters that wrap around like on a real drive
+    // (the extruder passes 2^31 counts after ~8 m of filament), so only
+    // work with wrapped differences.
+    double rel = (double)(int32_t)((uint32_t)target - (uint32_t)s->smooth)
+        - s->actual_frac;
+    double vel = vff * step + alpha * (rel - vff * step);
+    double move = vel + s->actual_frac;
+    int64_t whole = (int64_t)move;
+    s->actual_frac = move - whole;
+    s->smooth = (int32_t)((uint32_t)s->smooth + (uint32_t)whole);
     // Stability margin (> 1 means unstable)
     double m = kv_eff / SIM_KV_LIMIT;
     if (kp / (kv_eff > 0.1 ? kv_eff : 0.1) > m)
@@ -198,10 +210,9 @@ sim_plant_cycle(struct sim_slave *s, int32_t target, int64_t step)
         ripple = amp * sin(s->osc_phase);
         tq_ripple = (m - 1.) * 400. * sin(s->osc_phase);
     }
-    double vel = s->actual_f - (double)s->actual;
     double acc = vel - s->last_vel;
     s->last_vel = vel;
-    s->actual = (int32_t)(int64_t)(s->actual_f + ripple);
+    s->actual = (int32_t)((uint32_t)s->smooth + (uint32_t)(int32_t)ripple);
     // Torque in 0.1% of rated: friction + inertia * acceleration
     double tq = (vel > 1. ? 25. : vel < -1. ? -25. : 0.)
         + acc * (100. + j_true) * 0.00005 + tq_ripple;
@@ -283,11 +294,12 @@ sim_slave_cycle(struct sim_slave *s, const struct ecat_pdo_out *o)
             return;
         }
         sim_plant_cycle(s, target, step);
-        int32_t ferr = target - s->actual;
+        int32_t ferr = (int32_t)((uint32_t)target - (uint32_t)s->actual);
         if (ferr > SIM_FOLLOWING_LIMIT || ferr < -SIM_FOLLOWING_LIMIT)
             sim_fault(s, 0x8611);
     } else {
-        s->actual_f = s->actual;
+        s->smooth = s->actual;
+        s->actual_frac = 0.;
         s->torque = 0;
         s->last_vel = 0.;
     }
@@ -303,7 +315,8 @@ sim_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in, int count)
         in[i].statusword = s->statusword;
         in[i].error_code = s->error_code;
         in[i].position_actual = s->actual;
-        in[i].following_error = s->last_target - s->actual;
+        in[i].following_error = (int32_t)((uint32_t)s->last_target
+                                             - (uint32_t)s->actual);
         in[i].torque_actual = s->torque;
         in[i].digital_inputs = s->inputs;
     }

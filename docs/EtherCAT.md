@@ -255,6 +255,20 @@ sau đó màn **Move** jog được X (servo thật), Y và Z (giả lập) như
 thường. Các macro `SERVO_ON`, `SERVO_OFF`, `SERVO_STATUS`, `JOG_X` hiện ở
 màn **Macros**. `SERVO_OFF` (M84) tắt servo; muốn jog lại thì `G28` lại.
 
+## Lỗi 83.03 (Communications Synchronization Error)
+
+Drive Omron 1S báo 83.03 khi lỡ khung so với SYNC0 nhiều chu kỳ liên tiếp,
+vượt `2200h` (Communications Error Setting, mặc định 1, tức lỡ 2 chu kỳ liền
+là lỗi). Trên Fly C5 (kernel không phải PREEMPT_RT) thỉnh thoảng có đỉnh trễ
+tới ~800 µs. Cách xử lý đã thử:
+
+* Tạm tăng `cycle_time: 0.002`.
+* Đặt `2200h = 3` và lưu vào EEPROM bằng `ecat_sdo` (build bằng
+  `soem.mk`), khi `klipper-ecat-mcu` đang dừng:
+  `ecat_sdo eth0 --read`, `ecat_sdo eth0 --write 3`, rồi tắt/bật nguồn drive
+  (giá trị chỉ có hiệu lực sau khi drive khởi động lại). Trả về mặc định:
+  `--write 1`.
+
 ## Vì sao không dùng "chân ảo"
 
 Có thể khai báo chân ảo (`step_pin: ecat:ecat0_step`) để không phải sửa
