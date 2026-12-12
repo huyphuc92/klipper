@@ -96,7 +96,8 @@ canh tải hệ thống, không chỉ dựa vào độ trễ đo ở master.
 * **Bộ đếm của drive** `1C32h:0B` (SM-Event Missed: số lần dữ liệu đầu ra
   không cập nhật kịp vì lỡ sự kiện SM) và `1C32h:0C` (Cycle Time Too Small:
   drive chưa xử lý xong trước sự kiện kế tiếp). Klipper đọc bằng SDO mỗi
-  `drive_counter_interval` giây (mặc định 5, `0` = tắt) trong `[ethercat]`,
+  `drive_counter_interval` giây (**mặc định 0 = tắt**, xem cảnh báo dưới;
+  đọc một lần bằng `ETHERCAT_STATUS DRIVE=1`) trong `[ethercat]`,
   hiện ở `ETHERCAT_STATUS`, trong `printer.ethercat.drive_counters`, thành
   cột trong file CSV và phần tóm tắt cuối mỗi file log (mức tăng trong lúc
   in). Khi giá trị tăng, klippy.log có dòng cảnh báo.
@@ -121,6 +122,15 @@ chung khoá tx/rx của SOEM). Giờ chỉ gọi mỗi 1 s: một slave rời OP
 sai working counter của khung chu kỳ và bị phát hiện sau 3 chu kỳ. Mỗi lần
 SDO cũng thêm vài khung mailbox; đặt `drive_counter_interval: 0` nếu muốn
 loại hẳn yếu tố này khi đo.
+
+**Cảnh báo (12/12/2026):** sau khi cài PR 2 lên board, servo X thật báo
+83.03 thường xuyên (cả khi đứng yên vài giây) trong khi phía master không
+thấy khung trễ nào, watchdog dữ liệu quá trình của drive tăng. Nghi phạm
+chính là SDO (mailbox) chạy song song với khung chu kỳ khi bus ở OP, trước
+hết là lần đọc `1C32h` mỗi 5 s. Vì vậy `drive_counter_interval` mặc định
+về 0. Nếu xác nhận đúng, mọi SDO lúc OP (kể cả `ETHERCAT_TUNE`) sẽ chuyển
+sang chạy trong luồng realtime, mỗi chu kỳ một datagram ngay sau khung chu
+kỳ, thay vì luồng `ecat-mgmt`.
 
 Chưa xác minh trên drive thật:
 
