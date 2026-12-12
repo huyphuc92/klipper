@@ -97,6 +97,7 @@ extern const struct ecat_bus_ops ecat_bus_soem;
 // Simulator test hooks (only meaningful for ecat_bus_sim)
 void ecat_sim_inject_fault(int slave, uint16_t error_code);
 void ecat_sim_set_inputs(int slave, uint32_t digital_inputs);
+void ecat_sim_set_power(int slave, int on);
 
 // SDO abort codes used by the backends (CiA 301)
 #define SDO_ABORT_TIMEOUT       0x05040000

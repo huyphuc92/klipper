@@ -12,7 +12,9 @@
 import logging, math, os, time
 import stepper
 
-STATE_NAMES = {0: 'idle', 1: 'starting', 2: 'safe-op', 3: 'op', 4: 'error'}
+STATE_NAMES = {0: 'idle', 1: 'starting', 2: 'safe-op', 3: 'op', 4: 'error',
+               5: 'offline'}
+STATE_OP, STATE_ERROR, STATE_OFFLINE = 3, 4, 5
 ERROR_NAMES = {
     1: 'bus init failed', 2: 'bus did not reach OP', 3: 'frames lost',
     4: 'slave left OP', 5: 'configured servo not found', 6: 'servo fault',
@@ -399,6 +401,14 @@ class PrinterEtherCAT:
         self.sdo_mutex = self.reactor.mutex()
         self.sdo_seq = 0
         self.query_timing_cmd = None
+        # Bus connection (drives powered / cabled).  A missing drive is
+        # not a shutdown: klippy stays ready, warns and refuses to move
+        # the servos or start a print until the drives are connected.
+        self.query_offline_cmd = None
+        self.connected = None
+        self.offline_info = {}
+        self.missing = []
+        self.offline_message = None
         # Warn on the console when frames miss the drives' SYNC0 deadline.
         # The drive itself only faults after several late frames in a row
         # (Omron 1S: object 2200h + 1), so this is an early warning.
@@ -423,6 +433,9 @@ class PrinterEtherCAT:
         gcode.register_command("ETHERCAT_SIM_FAULT",
                                self.cmd_ETHERCAT_SIM_FAULT,
                                desc=self.cmd_ETHERCAT_SIM_FAULT_help)
+        gcode.register_command("ETHERCAT_SIM_POWER",
+                               self.cmd_ETHERCAT_SIM_POWER,
+                               desc=self.cmd_ETHERCAT_SIM_POWER_help)
         self._setup_mcu(config)
         self.logger = EtherCATLogger(config, self)
         from . import ethercat_tune
@@ -472,6 +485,12 @@ class PrinterEtherCAT:
             "ecat_sdo_query seq=%c", sdo_resp)
         self.reg_request_cmd = self.mcu.lookup_query_command(
             "ecat_reg_request seq=%c slave=%c addr=%hu size=%c", sdo_resp)
+        # Reason the bus is offline (older klipper_mcu builds lack it)
+        if self.mcu.try_lookup_command("ecat_master_offline_query"):
+            self.query_offline_cmd = self.mcu.lookup_query_command(
+                "ecat_master_offline_query",
+                "ecat_master_offline code=%c found=%c needed=%c tries=%u"
+                " msg=%*s")
         # Frame timing statistics (older EtherCAT klipper_mcu builds lack it)
         if self.mcu.try_lookup_command("ecat_master_timing_query") is not None:
             self.query_timing_cmd = self.mcu.lookup_query_command(
@@ -649,13 +668,15 @@ class PrinterEtherCAT:
     def _handle_connect(self):
         if self.mcu.is_fileoutput():
             return
-        # Wait for the bus to reach OP
+        self._wrap_print_commands()
+        # Wait for the bus to reach OP - or to report that drives are
+        # missing (bus offline, retried by the mcu every few seconds)
         end_time = self.reactor.monotonic() + self.startup_timeout
         while 1:
             state = self._query_master()
-            if state == 3:
+            if state in (STATE_OP, STATE_OFFLINE):
                 break
-            if state == 4:
+            if state == STATE_ERROR:
                 # The mcu reports the error and shuts down by itself
                 logging.error("EtherCAT bus failed to start: %s",
                               self.last_error)
@@ -670,21 +691,127 @@ class PrinterEtherCAT:
             logging.warning("EtherCAT realtime thread is not running with"
                             " SCHED_FIFO (is klipper_mcu started as root"
                             " with -r?)")
+        self._check_connection(startup=True)
         self.reactor.register_timer(self._poll_event, self.reactor.NOW)
     def _poll_event(self, eventtime):
         try:
             self._query_master()
+            self._check_connection()
             for s in self.servos:
                 s.query_status()
             self._check_late_frames(eventtime)
         except Exception:
             logging.exception("EtherCAT status query failed")
             return eventtime + 5.
-        if (self.drive_counter_interval
+        if (self.connected and self.drive_counter_interval
             and eventtime >= self.next_counter_time):
             self.next_counter_time = eventtime + self.drive_counter_interval
             self.read_drive_counters()
         return eventtime + 1.
+    # Bus connection tracking
+    def _query_offline(self):
+        if self.query_offline_cmd is None:
+            return {}
+        with self.query_mutex:
+            p = self.query_offline_cmd.send()
+        msg = p['msg']
+        if isinstance(msg, bytes):
+            msg = msg.decode('utf-8', 'replace')
+        return {'reason': ERROR_NAMES.get(p['code'], 'unknown'),
+                'found': p['found'], 'needed': p['needed'],
+                'tries': p['tries'], 'message': msg}
+    def _check_connection(self, startup=False):
+        state = self.master_status.get('state')
+        if state == 'op':
+            connected = True
+            info = {}
+            missing = []
+        elif state == 'offline':
+            connected = False
+            info = self._query_offline()
+            # Drives are in a line: all drives from the first unreachable
+            # one on are missing
+            found = info.get('found', 0)
+            missing = [s.get_name() for s in self.servos
+                       if s.get_slave() >= found]
+            if not missing:
+                # Bus up but not OP / connection just lost
+                missing = [s.get_name() for s in self.servos]
+        else:
+            # Starting up, or an error (the mcu then shuts down)
+            return
+        self.offline_info = info
+        if connected == self.connected and missing == self.missing:
+            return
+        was_connected = self.connected
+        self.connected = connected
+        self.missing = missing
+        gcode = self.printer.lookup_object('gcode')
+        if connected:
+            self.offline_message = None
+            self._set_warning(None)
+            if was_connected is not None:
+                gcode.respond_info("EtherCAT: all servo drives connected")
+            return
+        msg = self._offline_text()
+        self.offline_message = msg
+        self._set_warning(msg)
+        logging.warning(msg)
+        gcode.respond_raw("!! " + msg)
+        if was_connected:
+            # Lost while idle: the servos were disabled by the mcu and
+            # their position is no longer known
+            self.reactor.register_callback(self._motors_off)
+    def _offline_text(self):
+        names = []
+        for s in self.servos:
+            if s.get_name() in self.missing:
+                names.append("%s (drive %d)" % (s.get_name(),
+                                                s.get_slave() + 1))
+        info = self.offline_info
+        detail = info.get('message') or info.get('reason', '')
+        return ("EtherCAT servo not connected: %s. Check drive power and"
+                " EtherCAT cable (%s). Retrying automatically."
+                % (", ".join(names), detail))
+    def _set_warning(self, msg):
+        # Shown by Mainsail / Fluidd with the other Klipper warnings
+        configfile = self.printer.lookup_object('configfile')
+        warnings = [w for w in configfile.status_warnings
+                    if not w.get('ethercat')]
+        if msg is not None:
+            warnings.append({'type': 'runtime_warning', 'message': msg,
+                             'ethercat': True})
+        configfile.status_warnings = warnings
+    def _motors_off(self, eventtime):
+        gcode = self.printer.lookup_object('gcode')
+        try:
+            gcode.run_script("M84")
+        except self.printer.command_error as e:
+            logging.warning("EtherCAT: M84 after connection loss: %s", e)
+    def check_connected(self, names=None, action="move"):
+        # Raise a command error if (some of) the servos cannot be used
+        if self.connected is not False:
+            return
+        if names is not None and not [s for s in self.servos
+                                      if s.get_name() in names]:
+            return
+        raise self.printer.command_error(
+            "Cannot %s: %s" % (action, self.offline_message
+                               or "EtherCAT servo not connected"))
+    def _wrap_print_commands(self):
+        # Refuse to start / resume a print while drives are missing (the
+        # file list can still be browsed)
+        gcode = self.printer.lookup_object('gcode')
+        if self.printer.lookup_object('virtual_sdcard', None) is None:
+            return
+        for cmd in ['SDCARD_PRINT_FILE', 'M24']:
+            prev = gcode.register_command(cmd, None)
+            if prev is None:
+                continue
+            def wrapper(gcmd, prev=prev):
+                self.check_connected(action="start print")
+                return prev(gcmd)
+            gcode.register_command(cmd, wrapper, desc=None)
     def read_drive_counters(self):
         # Missed frame counters kept by the drives themselves
         for s in self.servos:
@@ -717,6 +844,7 @@ class PrinterEtherCAT:
         return [s.get_name() for s in servos]
     def ensure_enabled(self, names=None):
         # Enable servos (if needed) and wait for them to be ready
+        self.check_connected(names, "enable servo")
         stepper_enable = self.printer.lookup_object('stepper_enable')
         need = [n for n in self._servo_names(names)
                 if not stepper_enable.lookup_enable(n).is_motor_enabled()]
@@ -726,16 +854,21 @@ class PrinterEtherCAT:
         stepper_enable.set_motors_enable(need, True)
         return True
     def _handle_home_rails_begin(self, homing_state, rails):
-        if not self.auto_enable:
-            return
         names = set(s.get_name() for rail in rails
                     for s in rail.get_steppers())
+        self.check_connected(names, "home")
+        if not self.auto_enable:
+            return
         self.ensure_enabled(names)
     def get_status(self, eventtime):
         servos = {s.get_name(): s.get_last_status() for s in self.servos}
         return {'master': self.master_status, 'servos': servos,
                 'drive_counters': self.drive_counters,
-                'last_error': self.last_error}
+                'last_error': self.last_error,
+                'connected': bool(self.connected),
+                'missing_servos': self.missing,
+                'offline': self.offline_info,
+                'warning': self.offline_message}
     cmd_ETHERCAT_STATUS_help = "Report EtherCAT master and servo status"
     def cmd_ETHERCAT_STATUS(self, gcmd):
         if self.mcu is None:
@@ -753,6 +886,9 @@ class PrinterEtherCAT:
         timing = self.timing_summary()
         if timing:
             lines.append(timing)
+        if m['state'] == 'offline':
+            self._check_connection()
+            lines.append(self.offline_message or "EtherCAT bus offline")
         if self.drive_counter_interval or gcmd.get_int('DRIVE', 0):
             self.read_drive_counters()
         for s in self.servos:
@@ -810,6 +946,15 @@ class PrinterEtherCAT:
             raise gcmd.error("Invalid CODE")
         cmd = self.mcu.lookup_command("ecat_sim_fault slave=%c error_code=%hu")
         cmd.send([slave, code])
+
+    cmd_ETHERCAT_SIM_POWER_help = "Switch a simulated servo drive off / on"
+    def cmd_ETHERCAT_SIM_POWER(self, gcmd):
+        if self.interface != 'sim' and not self.sim_slaves:
+            raise gcmd.error("ETHERCAT_SIM_POWER requires simulated servos")
+        slave = gcmd.get_int('SLAVE', 1, minval=1, maxval=8) - 1
+        on = gcmd.get_int('ON', 0, minval=0, maxval=1)
+        cmd = self.mcu.lookup_command("ecat_sim_power slave=%c on=%c")
+        cmd.send([slave, on])
 
 def load_config(config):
     return PrinterEtherCAT(config)
