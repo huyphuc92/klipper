@@ -1,0 +1,14 @@
+# Systemd service for the EtherCAT klipper_mcu (see docs/EtherCAT.md)
+[Unit]
+Description=Klipper MCU with EtherCAT master
+Before=klipper.service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/klipper_ecat_mcu -r -I /tmp/klipper_ecat_mcu
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

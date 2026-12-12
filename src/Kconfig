@@ -302,10 +302,15 @@ config CANBUS_FILTER
     default y if CANSERIAL
 
 # Stepper optimizations
+config HAVE_STEPPER
+    # Step/dir stepper support (disabled when steppers are EtherCAT servos)
+    bool
+    depends on HAVE_GPIO && !WANT_ETHERCAT
+    default y
 config INLINE_STEPPER_HACK
     # Enables gcc to inline stepper_event() into the main timer irq handler
     bool
-    depends on HAVE_GPIO
+    depends on HAVE_STEPPER
     default y
 config HAVE_STEPPER_OPTIMIZED_BOTH_EDGE
     bool

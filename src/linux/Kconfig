@@ -20,4 +20,29 @@ config CLOCK_FREQ
     int
     default 50000000
 
+config WANT_ETHERCAT
+    bool "EtherCAT servo master (replaces step/dir steppers)"
+    default n
+    help
+        Build klipper_mcu as an EtherCAT master for CiA 402 servo
+        drives (cyclic synchronous position mode).  Steppers configured
+        on this mcu are driven over EtherCAT instead of step/dir pins.
+        See docs/EtherCAT.md.
+
+config ETHERCAT_SOEM
+    bool "Use SOEM for real EtherCAT hardware"
+    depends on WANT_ETHERCAT
+    default y
+    help
+        Link the SOEM EtherCAT master library.  If disabled, only the
+        built-in simulator (interface: sim) is available.
+
+config ETHERCAT_SOEM_DIR
+    string "SOEM source directory"
+    depends on ETHERCAT_SOEM
+    default "lib/soem"
+    help
+        Location of the SOEM v2 source tree.  Run
+        scripts/ethercat/fetch_soem.sh to download it.
+
 endif

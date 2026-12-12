@@ -1,0 +1,550 @@
+# Support for CiA 402 servo drives on an EtherCAT bus
+#
+# Copyright (C) 2026  huyphuc92
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
+# The EtherCAT master runs inside a dedicated klipper_mcu process (built
+# with CONFIG_WANT_ETHERCAT, see docs/EtherCAT.md).  Klipper drives each
+# servo like a normal stepper ("virtual steps"): the host still generates
+# queue_step commands and the mcu converts the step count reached every
+# cycle into an absolute target position (CSP mode).
+import logging, math, os, time
+import stepper
+
+STATE_NAMES = {0: 'idle', 1: 'starting', 2: 'safe-op', 3: 'op', 4: 'error'}
+ERROR_NAMES = {
+    1: 'bus init failed', 2: 'bus did not reach OP', 3: 'frames lost',
+    4: 'slave left OP', 5: 'configured servo not found', 6: 'servo fault',
+    7: 'servo enable timeout', 8: 'move while servo disabled',
+    9: 'stepper too far in past', 10: 'realtime thread setup failed',
+    11: 'lost contact with klippy',
+}
+CIA402_STATES = [
+    (0x4f, 0x00, 'not ready'), (0x4f, 0x40, 'switch on disabled'),
+    (0x6f, 0x21, 'ready to switch on'), (0x6f, 0x23, 'switched on'),
+    (0x6f, 0x27, 'operation enabled'), (0x6f, 0x07, 'quick stop active'),
+    (0x4f, 0x0f, 'fault reaction active'), (0x4f, 0x08, 'fault'),
+]
+
+def gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return a
+
+def cia402_state_name(statusword):
+    for mask, value, name in CIA402_STATES:
+        if statusword & mask == value:
+            return name
+    return 'unknown'
+
+# Enable "pin" that switches the drive via the CiA 402 state machine
+class EtherCATEnable:
+    def __init__(self, servo):
+        self._servo = servo
+    def set_digital(self, print_time, value):
+        self._servo.set_enable(print_time, value)
+
+# MCU_stepper variant that is configured as an EtherCAT servo axis
+class MCU_EtherCATStepper(stepper.MCU_stepper):
+    def __init__(self, config, ecat, slave, rotation_dist, steps_per_rotation,
+                 counts_num, counts_den, invert_dir, units_in_radians):
+        mcu = ecat.get_mcu()
+        step_params = {'chip': mcu, 'pin': None, 'invert': False}
+        dir_params = {'chip': mcu, 'pin': None, 'invert': invert_dir}
+        stepper.MCU_stepper.__init__(
+            self, config, step_params, dir_params, rotation_dist,
+            steps_per_rotation, 0., units_in_radians)
+        self._ecat = ecat
+        self._slave = slave
+        self._counts_num = counts_num
+        self._counts_den = counts_den
+        self._enable_cmd = self._query_cmd = None
+        self._last_disable_time = 0.
+        self._status = {}
+        # Peaks (in counts / 0.1%) accumulated between take_peaks() calls
+        self._peaks = {}
+    def _build_config(self):
+        mcu = self.get_mcu()
+        oid = self.get_oid()
+        mcu.add_config_cmd(
+            "config_ecat_stepper oid=%d slave=%d counts_num=%d counts_den=%d"
+            % (oid, self._slave, self._counts_num, self._counts_den))
+        self._setup_step_commands()
+        self._enable_cmd = mcu.lookup_command(
+            "ecat_servo_set_enable oid=%c clock=%u enable=%c")
+        self._query_cmd = mcu.lookup_query_command(
+            "ecat_servo_query oid=%c",
+            "ecat_servo_status oid=%c enabled=%c statusword=%hu"
+            " error_code=%hu position=%i following_error=%i target=%i"
+            " inputs=%u steps=%i torque=%hi ferr_peak=%u torque_peak=%hu",
+            oid=oid)
+    def setup_enable_line(self):
+        from . import stepper_enable
+        line = stepper_enable.StepperEnablePin(EtherCATEnable(self), 0)
+        line.enable_delay = self._ecat.enable_delay
+        return line
+    def set_enable(self, print_time, value):
+        mcu = self.get_mcu()
+        if value:
+            # Enabling early is harmless (the drive holds its position), so
+            # start the CiA 402 sequence up to enable_delay before the
+            # requested time - but never before a previous disable.
+            reactor = mcu.get_printer().get_reactor()
+            est = mcu.estimated_print_time(reactor.monotonic()) + 0.020
+            lead = self._ecat.enable_delay
+            print_time = max(print_time - lead, min(print_time, est),
+                             self._last_disable_time + 0.001)
+        else:
+            self._last_disable_time = print_time
+        clock = mcu.print_time_to_clock(print_time)
+        self._enable_cmd.send([self.get_oid(), clock & 0xffffffff,
+                               1 if value else 0], reqclock=clock)
+    def get_slave(self):
+        return self._slave
+    def get_counts_per_mm(self):
+        return (self._counts_num / float(self._counts_den)
+                / self.get_step_dist())
+    def query_status(self):
+        if self.get_mcu().is_fileoutput() or self._query_cmd is None:
+            return self._status
+        # Several reactor greenlets may query at once (poll timer, CSV log,
+        # G-code commands) - klippy allows only one pending query per oid
+        with self._ecat.query_mutex:
+            params = self._query_cmd.send([self.get_oid()])
+        cpm = self.get_counts_per_mm()
+        sw = params['statusword']
+        for key, val in (('ferr', params['ferr_peak']),
+                         ('torque', params['torque_peak'])):
+            for name, pk in self._peaks.items():
+                pk[key] = max(pk.get(key, 0), val)
+        self._status = {
+            'slave': self._slave + 1,
+            'enabled': bool(params['enabled']),
+            'statusword': sw,
+            'state': cia402_state_name(sw),
+            'error_code': params['error_code'],
+            'position': params['position'],
+            'target': params['target'],
+            'following_error': params['following_error'],
+            'following_error_mm': params['following_error'] / cpm,
+            'digital_inputs': params['inputs'],
+            'torque': params['torque'] * 0.1,
+            'steps': params['steps'],
+        }
+        return self._status
+    def take_peaks(self, name):
+        # Return and reset the peak |following error| (mm) and |torque| (%)
+        # seen since the previous call with the same name
+        pk = self._peaks.get(name)
+        self._peaks[name] = {}
+        if pk is None:
+            return None
+        return (pk.get('ferr', 0) / self.get_counts_per_mm(),
+                pk.get('torque', 0) * 0.1)
+    def get_last_status(self):
+        return self._status
+
+# CSV log of the servo tracking (following error, torque) during a print
+class EtherCATLogger:
+    def __init__(self, config, ecat):
+        self.ecat = ecat
+        self.printer = printer = config.get_printer()
+        self.reactor = printer.get_reactor()
+        log_dir = config.get('log_dir', None)
+        self.log_dir = None
+        if log_dir is not None:
+            self.log_dir = os.path.normpath(os.path.expanduser(log_dir))
+        self.interval = config.getfloat('log_interval', 0.100,
+                                        minval=0.020, maxval=10.)
+        self.fd = None
+        self.filename = None
+        self.auto = False
+        self.start_time = 0.
+        self.rows = 0
+        self.timer = None
+        self.print_stats = None
+        printer.register_event_handler("klippy:ready", self._handle_ready)
+        printer.register_event_handler("klippy:shutdown", self._stop_file)
+        gcode = printer.lookup_object('gcode')
+        gcode.register_command("ETHERCAT_LOG", self.cmd_ETHERCAT_LOG,
+                               desc=self.cmd_ETHERCAT_LOG_help)
+    def _handle_ready(self):
+        if self.ecat.mcu.is_fileoutput():
+            return
+        self.print_stats = self.printer.lookup_object('print_stats', None)
+        self.timer = self.reactor.register_timer(self._log_event,
+                                                 self.reactor.NOW)
+    def _print_state(self, eventtime):
+        if self.print_stats is None:
+            return '', ''
+        st = self.print_stats.get_status(eventtime)
+        return st.get('state', ''), st.get('filename', '')
+    def _start_file(self, filename, auto=False):
+        self._stop_file()
+        dirname = os.path.dirname(filename)
+        if dirname and not os.path.isdir(dirname):
+            os.makedirs(dirname)
+        self.fd = open(filename, 'w')
+        self.filename = filename
+        self.auto = auto
+        self.start_time = self.reactor.monotonic()
+        self.rows = 0
+        cols = ['time', 'print_state', 'file_position']
+        for srv in self.ecat.servos:
+            n = srv.get_name()
+            cols += ['%s_state' % n, '%s_following_error_mm' % n,
+                     '%s_ferr_peak_mm' % n, '%s_torque_pct' % n,
+                     '%s_torque_peak_pct' % n]
+        cols += ['latency_max_us', 'lost_frames']
+        self.fd.write(','.join(cols) + '\n')
+        for srv in self.ecat.servos:
+            srv.take_peaks('log')
+            srv.take_peaks('session')
+        logging.info("EtherCAT log started: %s", filename)
+    def _stop_file(self):
+        if self.fd is None:
+            return None
+        self.fd.close()
+        self.fd = None
+        summary = []
+        for srv in self.ecat.servos:
+            pk = srv.take_peaks('session')
+            if pk is not None:
+                summary.append("%s max following error %.4fmm max torque"
+                               " %.1f%%" % (srv.get_name(), pk[0], pk[1]))
+        msg = "EtherCAT log %s (%d rows, %.0fs)\n%s" % (
+            self.filename, self.rows,
+            self.reactor.monotonic() - self.start_time, "\n".join(summary))
+        logging.info(msg)
+        return msg
+    def _log_event(self, eventtime):
+        state, fname = self._print_state(eventtime)
+        gcode = self.printer.lookup_object('gcode')
+        if self.log_dir is not None:
+            if state == 'printing' and self.fd is None:
+                base = os.path.splitext(os.path.basename(fname))[0] or 'print'
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                self._start_file(os.path.join(
+                    self.log_dir, "ecat_%s_%s.csv" % (stamp, base)), True)
+                gcode.respond_info("EtherCAT log: %s" % (self.filename,))
+            elif state != 'printing' and self.fd is not None and self.auto:
+                gcode.respond_info(self._stop_file())
+        if self.fd is None:
+            return eventtime + 0.5
+        try:
+            m = self.ecat._query_master()
+            ms = self.ecat.master_status
+            vsd = self.printer.lookup_object('virtual_sdcard', None)
+            fpos = vsd.get_status(eventtime).get('file_position', 0) \
+                if vsd is not None else 0
+            row = ['%.3f' % (eventtime - self.start_time), state, str(fpos)]
+            for srv in self.ecat.servos:
+                st = srv.query_status()
+                pk = srv.take_peaks('log') or (0., 0.)
+                row += [st['state'].replace(' ', '_'),
+                        '%.5f' % st['following_error_mm'],
+                        '%.5f' % pk[0], '%.1f' % st['torque'],
+                        '%.1f' % pk[1]]
+            row += [str(ms['max_latency_us']), str(ms['wkc_errors'])]
+            self.fd.write(','.join(row) + '\n')
+            self.rows += 1
+        except Exception:
+            logging.exception("EtherCAT log failed")
+            self._stop_file()
+        return eventtime + self.interval
+    cmd_ETHERCAT_LOG_help = "Start/stop a CSV log of the EtherCAT servos"
+    def cmd_ETHERCAT_LOG(self, gcmd):
+        if self.ecat.mcu.is_fileoutput():
+            return
+        if gcmd.get_int('STOP', 0):
+            msg = self._stop_file()
+            gcmd.respond_info(msg or "EtherCAT log not running")
+            return
+        default_dir = self.log_dir or os.path.expanduser('~/printer_data/logs')
+        filename = gcmd.get('FILE', None)
+        if filename is None:
+            filename = os.path.join(default_dir, "ecat_%s.csv"
+                                    % (time.strftime("%Y%m%d_%H%M%S"),))
+        filename = os.path.expanduser(filename)
+        try:
+            self._start_file(filename)
+        except (IOError, OSError) as e:
+            raise gcmd.error("Unable to open log file: %s" % (e,))
+        gcmd.respond_info("EtherCAT log: %s" % (self.filename,))
+
+class PrinterEtherCAT:
+    def __init__(self, config):
+        self.printer = printer = config.get_printer()
+        self.reactor = printer.get_reactor()
+        self.mcu_name = config.get('mcu', 'ecat')
+        self.mcu = None
+        self.interface = config.get('interface', 'eth0')
+        if len(self.interface) >= 64 or not self.interface.strip():
+            raise config.error("Invalid ethercat interface")
+        self.cycle_time = config.getfloat('cycle_time', 0.001,
+                                          minval=0.000125, maxval=0.010)
+        self.cpu = config.getint('cpu', 3, minval=-1, maxval=127)
+        self.priority = config.getint('priority', 80, minval=0, maxval=99)
+        self.use_dc = config.getboolean('distributed_clocks', True)
+        self.sync0_shift = config.getint('sync0_shift_us', 0)
+        self.enable_delay = config.getfloat('enable_delay', 0.300, minval=0.)
+        self.auto_enable = config.getboolean('auto_enable_on_home', True)
+        self.startup_timeout = config.getfloat('startup_timeout', 15.,
+                                               minval=1.)
+        # The mcu disables the servos if klippy stops polling it
+        self.host_timeout = config.getfloat('host_timeout', 5., minval=0.)
+        if self.host_timeout and self.host_timeout < 2.:
+            raise config.error("ethercat host_timeout must be 0 or >= 2")
+        # Extra simulated servos appended after the real slaves (handy to
+        # run a full printer config with only one real drive)
+        self.sim_slaves = config.getint('sim_slaves', 0, minval=0, maxval=7)
+        self.config_section = config
+        self.servos = []
+        self.master_status = {}
+        self.last_error = None
+        self.query_master_cmd = None
+        self.query_mutex = self.reactor.mutex()
+        # Register handlers
+        printer.register_event_handler("klippy:mcu_identify",
+                                       self._handle_mcu_identify)
+        printer.register_event_handler("klippy:connect", self._handle_connect)
+        printer.register_event_handler("homing:home_rails_begin",
+                                       self._handle_home_rails_begin)
+        gcode = printer.lookup_object('gcode')
+        gcode.register_command("ETHERCAT_STATUS", self.cmd_ETHERCAT_STATUS,
+                               when_not_ready=True,
+                               desc=self.cmd_ETHERCAT_STATUS_help)
+        gcode.register_command("ETHERCAT_ENABLE", self.cmd_ETHERCAT_ENABLE,
+                               desc=self.cmd_ETHERCAT_ENABLE_help)
+        gcode.register_command("ETHERCAT_RESET_STATS",
+                               self.cmd_ETHERCAT_RESET_STATS,
+                               desc=self.cmd_ETHERCAT_RESET_STATS_help)
+        gcode.register_command("ETHERCAT_SIM_FAULT",
+                               self.cmd_ETHERCAT_SIM_FAULT,
+                               desc=self.cmd_ETHERCAT_SIM_FAULT_help)
+        self._setup_mcu(config)
+        self.logger = EtherCATLogger(config, self)
+    def _setup_mcu(self, config):
+        import mcu
+        try:
+            self.mcu = mcu.get_printer_mcu(self.printer, self.mcu_name)
+        except self.printer.config_error:
+            raise config.error("ethercat: unknown mcu '%s' (add a [mcu %s]"
+                               " section for the EtherCAT klipper_mcu)"
+                               % (self.mcu_name, self.mcu_name))
+        self.mcu.register_config_callback(self._build_config)
+        err_fmt = "ecat_error code=%c slave=%c value=%u msg=%*s"
+        if hasattr(self.mcu, 'register_serial_response'):
+            self.mcu.register_serial_response(self._handle_error, err_fmt)
+        else:
+            # Older klippy (eg, FlyOS Dec 2025)
+            self.mcu.register_response(self._handle_error, "ecat_error")
+    def get_mcu(self):
+        return self.mcu
+    def _build_config(self):
+        iface = ''.join(['%02x' % (c,) for c in bytearray(
+            self.interface.encode())])
+        self.mcu.add_config_cmd(
+            "config_ecat_master interface=%s cycle_us=%d cpu=%d priority=%d"
+            " use_dc=%d sync0_shift_us=%d host_timeout_ms=%d sim_slaves=%d"
+            % (iface, int(self.cycle_time * 1000000. + .5), self.cpu & 0xff,
+               self.priority, self.use_dc, self.sync0_shift,
+               int(self.host_timeout * 1000.), self.sim_slaves))
+        # Start the bus once all servo axes have been configured
+        self.mcu.add_config_cmd("ecat_master_start", is_init=True)
+        self.query_master_cmd = self.mcu.lookup_query_command(
+            "ecat_master_query",
+            "ecat_master_status state=%c slaves=%c realtime=%c cycles=%u"
+            " max_latency_us=%u last_latency_us=%u wkc_errors=%u"
+            " dc_error_ns=%i")
+        self.reset_stats_cmd = self.mcu.lookup_command(
+            "ecat_master_reset_stats")
+    def setup_servo_stepper(self, config, units_in_radians=False):
+        # Called from stepper.PrinterStepper() for [stepper_xxx] sections
+        # that contain an "ethercat_servo" option.
+        slave = config.getint('ethercat_servo', minval=1, maxval=8) - 1
+        for s in self.servos:
+            if s.get_slave() == slave:
+                raise config.error("ethercat_servo %d used multiple times"
+                                   % (slave + 1,))
+        if units_in_radians:
+            rotation_dist = 2. * math.pi
+            gear_ratio = stepper.parse_gear_ratio(config, True)
+        else:
+            rotation_dist = config.getfloat('rotation_distance', above=0.)
+            gear_ratio = stepper.parse_gear_ratio(config, True)
+        steps_per_rev = config.getint('steps_per_rotation', 10000, minval=1)
+        encoder_res = config.getint('encoder_resolution', 1 << 23, minval=1)
+        invert_dir = config.getboolean('ethercat_invert_dir', False)
+        g = gcd(encoder_res, steps_per_rev)
+        num, den = encoder_res // g, steps_per_rev // g
+        if num >= 1 << 32 or den >= 1 << 32:
+            raise config.error("ethercat: counts ratio too large")
+        s = MCU_EtherCATStepper(config, self, slave, rotation_dist,
+                                steps_per_rev * gear_ratio, num, den,
+                                invert_dir, units_in_radians)
+        self.servos.append(s)
+        return s
+    def _handle_error(self, params):
+        # Called from background thread
+        code = params['code']
+        msg = params['msg']
+        if isinstance(msg, bytes):
+            msg = msg.decode('utf-8', 'replace')
+        err = "EtherCAT error: %s (code=%d slave=%d value=0x%x) %s" % (
+            ERROR_NAMES.get(code, 'unknown'), code, params['slave'] + 1,
+            params['value'], msg)
+        self.last_error = err
+        logging.error(err)
+        self.reactor.register_async_callback(
+            (lambda e: self._respond_error(err)))
+    def _respond_error(self, err):
+        gcode = self.printer.lookup_object('gcode')
+        gcode.respond_info(err)
+    def _handle_mcu_identify(self):
+        if self.mcu.is_fileoutput():
+            return
+        if self.mcu.try_lookup_command("ecat_master_start") is None:
+            raise self.printer.config_error(
+                "mcu '%s' was not built with EtherCAT support"
+                " (CONFIG_WANT_ETHERCAT)" % (self.mcu_name,))
+    def _query_master(self):
+        with self.query_mutex:
+            params = self.query_master_cmd.send()
+        self.master_status = {
+            'state': STATE_NAMES.get(params['state'], 'unknown'),
+            'slaves': params['slaves'],
+            'realtime': bool(params['realtime']),
+            'cycles': params['cycles'],
+            'max_latency_us': params['max_latency_us'],
+            'last_latency_us': params['last_latency_us'],
+            'wkc_errors': params['wkc_errors'],
+            'dc_error_ns': params['dc_error_ns'],
+        }
+        return params['state']
+    def _handle_connect(self):
+        if self.mcu.is_fileoutput():
+            return
+        # Wait for the bus to reach OP
+        end_time = self.reactor.monotonic() + self.startup_timeout
+        while 1:
+            state = self._query_master()
+            if state == 3:
+                break
+            if state == 4:
+                # The mcu reports the error and shuts down by itself
+                logging.error("EtherCAT bus failed to start: %s",
+                              self.last_error)
+                break
+            if self.reactor.monotonic() > end_time:
+                raise self.printer.config_error(
+                    "EtherCAT bus did not reach OP within %.0f seconds"
+                    % (self.startup_timeout,))
+            self.reactor.pause(self.reactor.monotonic() + 0.100)
+        logging.info("EtherCAT master: %s", self.master_status)
+        if not self.master_status.get('realtime') and self.priority:
+            logging.warning("EtherCAT realtime thread is not running with"
+                            " SCHED_FIFO (is klipper_mcu started as root"
+                            " with -r?)")
+        self.reactor.register_timer(self._poll_event, self.reactor.NOW)
+    def _poll_event(self, eventtime):
+        try:
+            self._query_master()
+            for s in self.servos:
+                s.query_status()
+        except Exception:
+            logging.exception("EtherCAT status query failed")
+            return eventtime + 5.
+        return eventtime + 1.
+    def _servo_names(self, names=None):
+        servos = self.servos
+        if names is not None:
+            servos = [s for s in servos if s.get_name() in names]
+        return [s.get_name() for s in servos]
+    def ensure_enabled(self, names=None):
+        # Enable servos (if needed) and wait for them to be ready
+        stepper_enable = self.printer.lookup_object('stepper_enable')
+        need = [n for n in self._servo_names(names)
+                if not stepper_enable.lookup_enable(n).is_motor_enabled()]
+        if not need:
+            return False
+        # set_motors_enable() also waits enable_delay
+        stepper_enable.set_motors_enable(need, True)
+        return True
+    def _handle_home_rails_begin(self, homing_state, rails):
+        if not self.auto_enable:
+            return
+        names = set(s.get_name() for rail in rails
+                    for s in rail.get_steppers())
+        self.ensure_enabled(names)
+    def get_status(self, eventtime):
+        servos = {s.get_name(): s.get_last_status() for s in self.servos}
+        return {'master': self.master_status, 'servos': servos,
+                'last_error': self.last_error}
+    cmd_ETHERCAT_STATUS_help = "Report EtherCAT master and servo status"
+    def cmd_ETHERCAT_STATUS(self, gcmd):
+        if self.mcu is None:
+            raise gcmd.error("EtherCAT not configured: %s" % (
+                self.last_error or "see klippy.log",))
+        if self.mcu.is_fileoutput():
+            return
+        self._query_master()
+        m = self.master_status
+        lines = ["EtherCAT %s: state=%s slaves=%d realtime=%s cycles=%d"
+                 " latency max=%dus last=%dus lost_frames=%d dc_error=%dns"
+                 % (self.interface, m['state'], m['slaves'], m['realtime'],
+                    m['cycles'], m['max_latency_us'], m['last_latency_us'],
+                    m['wkc_errors'], m['dc_error_ns'])]
+        for s in self.servos:
+            st = s.query_status()
+            lines.append(
+                "%s (slave %d): %s enabled=%s statusword=0x%04x"
+                " error=0x%04x position=%d following_error=%d (%.4fmm)"
+                " torque=%.1f%% inputs=0x%08x" % (
+                    s.get_name(), st['slave'], st['state'], st['enabled'],
+                    st['statusword'], st['error_code'], st['position'],
+                    st['following_error'], st['following_error_mm'],
+                    st['torque'], st['digital_inputs']))
+        if self.last_error:
+            lines.append("Last error: %s" % (self.last_error,))
+        gcmd.respond_info("\n".join(lines))
+    cmd_ETHERCAT_ENABLE_help = "Enable EtherCAT servos and wait until ready"
+    def cmd_ETHERCAT_ENABLE(self, gcmd):
+        name = gcmd.get('STEPPER', None)
+        names = None if name is None else [name]
+        if name is not None and not self._servo_names(names):
+            raise gcmd.error("Unknown EtherCAT servo '%s'" % (name,))
+        self.ensure_enabled(names)
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.wait_moves()
+        if self.mcu.is_fileoutput():
+            return
+        for s in self.servos:
+            if names is not None and s.get_name() not in names:
+                continue
+            st = s.query_status()
+            if not st['enabled']:
+                raise gcmd.error("Servo %s not enabled (state=%s error=0x%04x)"
+                                 % (s.get_name(), st['state'],
+                                    st['error_code']))
+        gcmd.respond_info("EtherCAT servos enabled")
+    cmd_ETHERCAT_RESET_STATS_help = "Reset EtherCAT latency statistics"
+    def cmd_ETHERCAT_RESET_STATS(self, gcmd):
+        self.reset_stats_cmd.send()
+    cmd_ETHERCAT_SIM_FAULT_help = "Inject a fault in a simulated servo"
+    def cmd_ETHERCAT_SIM_FAULT(self, gcmd):
+        if self.interface != 'sim' and not self.sim_slaves:
+            raise gcmd.error("ETHERCAT_SIM_FAULT requires simulated servos")
+        slave = gcmd.get_int('SLAVE', 1, minval=1, maxval=8) - 1
+        try:
+            code = int(gcmd.get('CODE', '0x7500'), 0)
+        except ValueError:
+            raise gcmd.error("Invalid CODE")
+        if not 0 < code <= 0xffff:
+            raise gcmd.error("Invalid CODE")
+        cmd = self.mcu.lookup_command("ecat_sim_fault slave=%c error_code=%hu")
+        cmd.send([slave, code])
+
+def load_config(config):
+    return PrinterEtherCAT(config)

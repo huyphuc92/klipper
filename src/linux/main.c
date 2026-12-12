@@ -9,10 +9,14 @@
 #include <string.h> // memset
 #include <unistd.h> // getopt
 #include <sys/mman.h> // mlockall MCL_CURRENT MCL_FUTURE
+#include "autoconf.h" // CONFIG_WANT_ETHERCAT
 #include "board/misc.h" // console_sendf
 #include "command.h" // DECL_CONSTANT
 #include "internal.h" // console_setup
 #include "sched.h" // sched_main
+#if CONFIG_WANT_ETHERCAT
+ #include "ecat.h" // ecat_prepare_exit
+#endif
 
 DECL_CONSTANT_STR("MCU", "linux");
 
@@ -53,6 +57,9 @@ command_config_reset(uint32_t *args)
 {
     if (! sched_is_shutdown())
         shutdown("config_reset only available when shutdown");
+#if CONFIG_WANT_ETHERCAT
+    ecat_prepare_exit();
+#endif
     int ret = execv(orig_argv[0], orig_argv);
     report_errno("execv", ret);
 }
