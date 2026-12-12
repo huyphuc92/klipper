@@ -16,6 +16,9 @@ flash: $(OUT)klipper.elf
 # EtherCAT master (see docs/EtherCAT.md)
 src-$(CONFIG_WANT_ETHERCAT) += linux/ecat_master.c linux/ecat_stepper.c \
     linux/ecat_bus_sim.c
+ifeq ($(CONFIG_WANT_ETHERCAT),y)
+CFLAGS_klipper.elf += -lm
+endif
 
 ifeq ($(CONFIG_ETHERCAT_SOEM),y)
 SOEM_DIR := $(patsubst "%",%,$(CONFIG_ETHERCAT_SOEM_DIR))

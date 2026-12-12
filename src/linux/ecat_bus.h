@@ -13,6 +13,8 @@
 #include <stdint.h> // uint16_t
 
 #define ECAT_MAX_SLAVES 8
+// Largest SDO upload / register read handled (10F3h messages are 30 bytes)
+#define ECAT_SDO_MAX 32
 
 // Process data written to each CiA 402 drive every cycle (RxPDO)
 struct ecat_pdo_out {
@@ -28,6 +30,25 @@ struct ecat_pdo_in {
     int16_t torque_actual;      // 6077h (0.1% of rated torque)
     int32_t following_error;    // 60F4h
     uint32_t digital_inputs;    // 60FDh
+};
+
+// Mailbox (CoE SDO) or ESC register request handled by mbx_cycle()
+enum { ECAT_MBX_SDO, ECAT_MBX_REG };
+struct ecat_mbx_req {
+    // Request
+    int type, slave, write;             // slave is 0 based
+    uint16_t index;                     // SDO index or ESC register address
+    uint8_t sub;
+    int size;                           // write size / read buffer size
+    uint8_t data[ECAT_SDO_MAX];
+    uint32_t timeout_cycles;
+    // Result
+    int ret;                            // 0 ok, -1 failed
+    uint32_t abort_code;
+    int result_size;
+    // Backend state
+    int step;
+    uint32_t cycles, tries;
 };
 
 struct ecat_bus_config {
@@ -52,9 +73,18 @@ struct ecat_bus_ops {
                     , int count);
     // Return the last DC reference time (ns) or 0 if no DC
     int64_t (*dc_time)(void);
-    // Check (non-realtime) that all slaves are still OPERATIONAL.
-    // Returns 0 if ok.
+    // Check that all slaves are still OPERATIONAL.  Called by the realtime
+    // thread about once per second right after exchange(); must cost no
+    // more than one short datagram in the normal case.  Returns 0 if ok.
     int (*check_state)(char *errbuf, int errlen);
+    // Non-realtime mailbox / register access, called by the realtime
+    // thread once per cycle right after exchange() while a request is
+    // active.  Each call issues at most one short datagram so the cyclic
+    // frame is never delayed and only one thread ever uses the network
+    // card (SDO from another thread blocked the cyclic exchange for ~8 ms
+    // and caused Omron error 83.03).  Returns 1 when the request is
+    // finished (result fields filled), 0 while still in progress.
+    int (*mbx_cycle)(struct ecat_mbx_req *req);
     // Return bus to INIT and close the socket.  Callers should first
     // disable the drives (see ecat_master.c) - stopping the frames while
     // a drive is enabled raises a drive error (Omron error 83).
@@ -67,6 +97,14 @@ extern const struct ecat_bus_ops ecat_bus_soem;
 // Simulator test hooks (only meaningful for ecat_bus_sim)
 void ecat_sim_inject_fault(int slave, uint16_t error_code);
 void ecat_sim_set_inputs(int slave, uint32_t digital_inputs);
+
+// SDO abort codes used by the backends (CiA 301)
+#define SDO_ABORT_TIMEOUT       0x05040000
+#define SDO_ABORT_NO_OBJECT     0x06020000
+#define SDO_ABORT_READ_ONLY     0x06010002
+#define SDO_ABORT_SIZE          0x06070010
+#define SDO_ABORT_RANGE         0x06090030
+#define SDO_ABORT_GENERAL       0x08000000
 
 // CiA 402 helpers (shared by klipper_mcu and the standalone test program)
 enum {

@@ -16,8 +16,9 @@ có gắn EtherCAT master SOEM.
 ```
 klippy (host)  --queue_step-->  klipper_mcu "ecat"  --EtherCAT 1 ms-->  servo
                                  ├─ luồng lệnh Klipper (như MCU thường)
-                                 ├─ ecat-mgmt: dò bus, PDO, CSP, DC, OP
-                                 └─ ecat-rt: SCHED_FIFO, ghim CPU 3
+                                 ├─ ecat-mgmt: dò bus, PDO, CSP, DC, OP (rồi thoát)
+                                 └─ ecat-rt: SCHED_FIFO, ghim CPU 3; PDO mỗi chu kỳ,
+                                    sau đó 1 datagram SDO/ESC/AL status nếu cần
 ```
 
 * Phía host không thay đổi cách tính quỹ đạo: input shaper, pressure
@@ -186,6 +187,10 @@ Lệnh G-code:
 * `ETHERCAT_LOG [FILE=...]` / `ETHERCAT_LOG STOP=1`: ghi log CSV bằng tay
   (khi có `log_dir` thì mỗi lần in tự ghi một file).
 * `ETHERCAT_SIM_FAULT SLAVE=n CODE=0x7500`: giả lập lỗi ở servo giả lập.
+* `ETHERCAT_SDO_READ/WRITE/SAVE`, `ETHERCAT_TUNE AXIS=X`,
+  `ETHERCAT_DIAG_HISTORY`, `ETHERCAT_ESC_COUNTERS`: đọc/ghi tham số drive,
+  tự chỉnh gain, chẩn đoán khung trễ phía drive, xem
+  [EtherCAT_Tuning.md](EtherCAT_Tuning.md).
 * `M84`/`SET_STEPPER_ENABLE` hoạt động như với stepper.
 
 Servo được tự bật trước khi homing (`auto_enable_on_home`). Lệnh
@@ -266,6 +271,21 @@ tới ~800 µs. Cách xử lý đã thử:
   `ecat_sdo eth0 --read`, `ecat_sdo eth0 --write 3`, rồi tắt/bật nguồn drive
   (giá trị chỉ có hiệu lực sau khi drive khởi động lại). Trả về mặc định:
   `--write 1`.
+
+## Kinh nghiệm vận hành trên Fly C5
+
+* **Không đọc/ghi đĩa nặng trên board khi bus EtherCAT đang chạy**, nhất là
+  khi đang in: nén file (tar/gzip), `git clone/pull`, build firmware,
+  chép file lớn. Ngày 12/12/2026, nén một file sao lưu 72 MB và git clone
+  trên board (máy đứng yên, chu kỳ 1 ms) làm luồng realtime trễ tới 12,7 ms
+  (468 khung trễ, 13 khung liên tiếp), Klipper báo "frames lost" và
+  shutdown, drive ghi lỗi FF83 (mất đồng bộ) vào `10F3h`. Nguyên nhân gốc
+  (I/O eMMC hay page fault của luồng realtime) chưa rõ.
+* Cách làm an toàn: dừng `klipper` và `klipper-ecat-mcu` trước khi build,
+  sao lưu hay cập nhật; hoặc làm các việc đó trên máy khác rồi chỉ chép
+  binary/file nhỏ lên board.
+* Sau sự cố, `ETHERCAT_DIAG_HISTORY` và `ETHERCAT_ESC_COUNTERS` cho biết
+  drive đã thấy gì (xem [EtherCAT_Tuning.md](EtherCAT_Tuning.md)).
 
 ## Vì sao không dùng "chân ảo"
 

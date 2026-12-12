@@ -11,7 +11,9 @@
 // that time into an absolute target position for the drive.  This file
 // replaces src/stepper.c in klipper_mcu builds with CONFIG_WANT_ETHERCAT.
 
+#include <math.h> // sqrt
 #include <stdlib.h> // calloc
+#include <string.h> // memcpy
 #include "basecmd.h" // oid_alloc
 #include "board/irq.h" // irq_disable
 #include "board/misc.h" // timer_read_time
@@ -185,6 +187,42 @@ command_ecat_servo_query(uint32_t *args)
 }
 DECL_COMMAND_FLAGS(command_ecat_servo_query, HF_IN_SHUTDOWN,
                    "ecat_servo_query oid=%c");
+
+// Report following error / torque statistics accumulated by the realtime
+// thread since the previous call (while the servo was enabled) and start
+// a new window.  Units: encoder counts and 0.1% of rated torque.
+void
+command_ecat_servo_stats(uint32_t *args)
+{
+    uint8_t oid = args[0];
+    struct ecat_axis *a = ecat_stepper_oid_lookup(oid)->axis;
+    struct ecat_axis_stats st;
+    uint32_t seq1, seq2;
+    int tries = 0;
+    do {
+        seq1 = atomic_load_explicit(&a->stats_seq, memory_order_acquire);
+        memcpy(&st, &a->stats, sizeof(st));
+        atomic_thread_fence(memory_order_acquire);
+        seq2 = atomic_load_explicit(&a->stats_seq, memory_order_relaxed);
+    } while ((seq1 != seq2 || (seq1 & 1)) && ++tries < 1000);
+    atomic_fetch_add_explicit(&a->stats_reset, 1, memory_order_release);
+    int32_t ferr_mean = 0, torque_mean = 0;
+    uint32_t ferr_rms = 0, torque_rms = 0;
+    if (st.count) {
+        ferr_mean = st.ferr_sum / (int64_t)st.count;
+        torque_mean = st.torque_sum / (int64_t)st.count;
+        double fr = sqrt((double)st.ferr_sq / st.count);
+        ferr_rms = fr > 4e9 ? 4000000000u : (uint32_t)fr;
+        torque_rms = sqrt((double)st.torque_sq / st.count);
+    }
+    sendf("ecat_servo_stats_result oid=%c count=%u ferr_mean=%i ferr_rms=%u"
+          " ferr_min=%i ferr_max=%i torque_mean=%i torque_rms=%u"
+          " torque_min=%hi torque_max=%hi"
+          , oid, st.count, ferr_mean, ferr_rms, st.ferr_min, st.ferr_max
+          , torque_mean, torque_rms, st.torque_min, st.torque_max);
+}
+DECL_COMMAND_FLAGS(command_ecat_servo_stats, HF_IN_SHUTDOWN,
+                   "ecat_servo_stats oid=%c");
 
 void
 ecat_stepper_shutdown(void)

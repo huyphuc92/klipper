@@ -10,11 +10,13 @@
 //    (ecat_stepper.c).  A periodic timer polls the realtime thread for
 //    errors and turns them into a Klipper shutdown.
 //  - "ecat-mgmt" thread: brings the bus up (scan, PDO mapping, CSP mode,
-//    DC, SAFE-OP -> OP) and later checks slave states.  Not realtime.
+//    DC, SAFE-OP -> OP) and then exits.  Not realtime.
 //  - "ecat-rt" thread: SCHED_FIFO, pinned to one CPU.  Every cycle it
 //    converts the queued step sequence into an absolute position for each
 //    drive (607Ah), runs the CiA 402 state machine and exchanges process
-//    data with the drives.
+//    data with the drives.  Once the bus is OP it also does all non
+//    cyclic traffic (SDO, ESC registers, slave state check), one short
+//    datagram per cycle after the cyclic frame.
 
 #define _GNU_SOURCE
 #include <errno.h> // EINTR
@@ -66,7 +68,7 @@ static struct {
     // Thread state
     pthread_t rt_thread, mgmt_thread;
     atomic_int bus_state, slave_count, rt_running, rt_is_realtime;
-    atomic_int bus_inited, mgmt_started;
+    atomic_int bus_inited, mgmt_started, sdo_ready;
     atomic_int mcu_shutdown, stopping, drives_off, exit_requested;
     atomic_llong last_host_ns;
     // Error reporting (first error wins)
@@ -77,9 +79,36 @@ static struct {
     // Statistics
     atomic_uint cycles, wkc_errors, max_latency_ns, last_latency_ns;
     atomic_int dc_error_ns;
+    // Frame timing: a frame is "late" when it is sent after the drives'
+    // next SYNC0 event (cycle - ECAT_DC_SYNC_OFFSET_NS after the planned
+    // send time).  The drive then misses one set of outputs; it tolerates
+    // a few in a row (Omron 1S: 2200h) before raising error 83.03.
+    atomic_uint over_half, over_3q, late_frames, late_run, late_run_max;
+    atomic_uint max_send_ns, max_exchange_ns;
     // Command thread polling
     struct timer poll_timer;
+    // SDO request handed from the command thread to the rt thread.
+    // sdo_state: SDO_IDLE -> SDO_PENDING (command thread) -> SDO_DONE
+    // (rt thread) -> SDO_IDLE (command thread, after reporting)
+    atomic_int sdo_state;
+    struct {
+        uint8_t seq, slave, type, write, sub, size;
+        uint16_t index;
+        uint32_t value, timeout_us;
+        // Result
+        int32_t status;
+        uint32_t abort_code;
+        uint8_t result_size;
+        uint8_t data[ECAT_SDO_MAX];
+    } sdo;
 } Ecat;
+
+enum { MBX_SDO, MBX_REG };
+
+enum { SDO_IDLE, SDO_PENDING, SDO_DONE };
+// Result status of an SDO request
+enum { SDO_ST_OK = 0, SDO_ST_PENDING = 1, SDO_ST_ABORT = -1, SDO_ST_BUSY = -2,
+       SDO_ST_NOBUS = -3 };
 
 static struct task_wake ecat_wake;
 
@@ -176,6 +205,37 @@ axis_counts(struct ecat_axis *a)
  * Realtime thread
  ****************************************************************/
 
+// Accumulate following error / torque statistics (used by ETHERCAT_TUNE)
+static void
+axis_update_stats(struct ecat_axis *a, const struct ecat_pdo_in *in)
+{
+    struct ecat_axis_stats *st = &a->stats;
+    uint32_t r = atomic_load_explicit(&a->stats_reset, memory_order_acquire);
+    atomic_fetch_add_explicit(&a->stats_seq, 1, memory_order_acq_rel);
+    if (r != a->rt_stats_reset) {
+        a->rt_stats_reset = r;
+        memset(st, 0, sizeof(*st));
+    }
+    if (a->enabled_rt) {
+        int32_t fe = in->following_error;
+        int16_t tq = in->torque_actual;
+        if (!st->count) {
+            st->ferr_min = st->ferr_max = fe;
+            st->torque_min = st->torque_max = tq;
+        }
+        st->count++;
+        st->ferr_sum += fe;
+        st->ferr_sq += (uint64_t)((int64_t)fe * fe);
+        st->torque_sum += tq;
+        st->torque_sq += (uint64_t)((int32_t)tq * tq);
+        if (fe < st->ferr_min) st->ferr_min = fe;
+        if (fe > st->ferr_max) st->ferr_max = fe;
+        if (tq < st->torque_min) st->torque_min = tq;
+        if (tq > st->torque_max) st->torque_max = tq;
+    }
+    atomic_fetch_add_explicit(&a->stats_seq, 1, memory_order_release);
+}
+
 static void
 ts_add_ns(struct timespec *ts, int64_t ns)
 {
@@ -218,6 +278,101 @@ check_host_timeout(const struct timespec *now)
         any |= atomic_load(&Ecat.axes[i]->enable_req);
     if (any)
         ecat_set_error(EE_HOST_TIMEOUT, 0, 0, NULL);
+}
+
+static void
+atomic_max(atomic_uint *v, uint32_t val)
+{
+    if (val > atomic_load(v))
+        atomic_store(v, val);
+}
+
+// Track how close each frame came to missing the drives' SYNC0 deadline
+static void
+update_frame_timing(int64_t send_ns, int64_t exchange_ns, int64_t cycle_ns)
+{
+    if (send_ns < 0)
+        send_ns = 0;
+    if (exchange_ns < 0)
+        exchange_ns = 0;
+    atomic_max(&Ecat.max_send_ns, send_ns);
+    atomic_max(&Ecat.max_exchange_ns, exchange_ns);
+    if (send_ns > cycle_ns / 2)
+        atomic_fetch_add(&Ecat.over_half, 1);
+    if (send_ns > cycle_ns * 3 / 4)
+        atomic_fetch_add(&Ecat.over_3q, 1);
+    if (send_ns >= cycle_ns - ECAT_DC_SYNC_OFFSET_NS) {
+        atomic_fetch_add(&Ecat.late_frames, 1);
+        uint32_t run = atomic_load(&Ecat.late_run) + 1;
+        atomic_store(&Ecat.late_run, run);
+        atomic_max(&Ecat.late_run_max, run);
+    } else {
+        atomic_store(&Ecat.late_run, 0);
+    }
+}
+
+// Non cyclic bus traffic, done by the realtime thread right after the
+// cyclic exchange so that only one thread ever uses the network card:
+// a pending SDO / register request advances by one datagram per cycle,
+// otherwise the slave states are checked about once per second.
+#define STATE_CHECK_NS 1000000000LL
+#define REG_TIMEOUT_US 50000
+
+static void
+rt_service_mailbox(int64_t cycle_ns)
+{
+    static struct ecat_mbx_req req;
+    static int active;
+    static uint32_t check_cycles;
+    if (!atomic_load(&Ecat.sdo_ready))
+        return;
+    if (!active && atomic_load_explicit(&Ecat.sdo_state, memory_order_acquire)
+        == SDO_PENDING) {
+        memset(&req, 0, sizeof(req));
+        req.type = Ecat.sdo.type == MBX_REG ? ECAT_MBX_REG : ECAT_MBX_SDO;
+        req.slave = Ecat.sdo.slave;
+        req.write = Ecat.sdo.write;
+        req.index = Ecat.sdo.index;
+        req.sub = Ecat.sdo.sub;
+        req.size = Ecat.sdo.size;
+        if (req.size > ECAT_SDO_MAX)
+            req.size = ECAT_SDO_MAX;
+        if (req.write)
+            memcpy(req.data, &Ecat.sdo.value, sizeof(Ecat.sdo.value));
+        uint32_t timeout_us = Ecat.sdo.timeout_us;
+        if (!timeout_us || req.type == ECAT_MBX_REG)
+            timeout_us = REG_TIMEOUT_US;
+        req.timeout_cycles = (uint64_t)timeout_us * 1000 / cycle_ns + 10;
+        active = 1;
+    }
+    if (active) {
+        if (!Ecat.bus->mbx_cycle(&req))
+            return;
+        active = 0;
+        int size = req.result_size;
+        if (req.ret || size < 0 || size > ECAT_SDO_MAX)
+            size = 0;
+        if (!Ecat.sdo.write) {
+            uint32_t value = 0;
+            memcpy(&value, req.data, size < 4 ? size : 4);
+            Ecat.sdo.value = value;
+            memcpy(Ecat.sdo.data, req.data, sizeof(Ecat.sdo.data));
+        }
+        Ecat.sdo.result_size = size;
+        Ecat.sdo.abort_code = req.abort_code;
+        Ecat.sdo.status = req.ret ? SDO_ST_ABORT : SDO_ST_OK;
+        atomic_store_explicit(&Ecat.sdo_state, SDO_DONE
+                              , memory_order_release);
+        return;
+    }
+    if (++check_cycles < STATE_CHECK_NS / cycle_ns || atomic_load(&Ecat.error)
+        || atomic_load(&Ecat.stopping))
+        return;
+    check_cycles = 0;
+    char err[96];
+    err[0] = '\0';
+    if (Ecat.bus->check_state(err, sizeof(err)))
+        ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
 }
 
 static void *
@@ -345,7 +500,13 @@ ecat_rt_thread(void *arg)
         atomic_store(&Ecat.drives_off, all_off && have_inputs);
 
         // Exchange process data
+        struct timespec t_send, t_done;
+        clock_gettime(CLOCK_MONOTONIC, &t_send);
         int ret = Ecat.bus->exchange(out, in, nslaves);
+        clock_gettime(CLOCK_MONOTONIC, &t_done);
+        if (cycle > 100)
+            update_frame_timing(ts_diff_ns(&t_send, &wake)
+                                , ts_diff_ns(&t_done, &t_send), cycle_ns);
         if (ret) {
             atomic_fetch_add(&Ecat.wkc_errors, 1);
             if (++wkc_bad >= WKC_ERROR_LIMIT && is_op)
@@ -379,6 +540,7 @@ ecat_rt_thread(void *arg)
                 if (atq > atomic_load(&a->torque_peak))
                     atomic_store(&a->torque_peak, atq);
             }
+            axis_update_stats(a, &in[s]);
             int state = cia402_state(in[s].statusword);
             if (a->enabled_rt && !in_shutdown
                 && (state == CIA402_FAULT
@@ -394,6 +556,8 @@ ecat_rt_thread(void *arg)
                                 , &dc_integral, &phase);
             atomic_store(&Ecat.dc_error_ns, (int)phase);
         }
+
+        rt_service_mailbox(cycle_ns);
     }
     return NULL;
 }
@@ -468,15 +632,12 @@ ecat_mgmt_thread(void *arg)
         }
     }
     atomic_store(&Ecat.bus_state, BS_OP);
-    // Supervise
-    while (!atomic_load(&Ecat.error) && !atomic_load(&Ecat.stopping)) {
-        ts.tv_nsec = 50000000;
-        nanosleep(&ts, NULL);
-        if (Ecat.bus->check_state(err, sizeof(err))) {
-            ecat_set_error(EE_SLAVE_STATE, 0, 0, err);
-            break;
-        }
-    }
+    // From here on the realtime thread also serves SDO / register
+    // requests and checks the slave states (see rt_service_mailbox()):
+    // only that thread touches the network card.  SDO access stays
+    // available after an error (to read drive diagnostics) as long as the
+    // bus was brought up.
+    atomic_store(&Ecat.sdo_ready, 1);
     return NULL;
 }
 
@@ -540,6 +701,18 @@ hybrid_check_state(char *errbuf, int errlen)
     return Ecat.real ? Ecat.real->check_state(errbuf, errlen) : 0;
 }
 
+static int
+hybrid_mbx_cycle(struct ecat_mbx_req *req)
+{
+    int n = Ecat.real_count;
+    if (req->slave < n)
+        return Ecat.real->mbx_cycle(req);
+    req->slave -= n;
+    int ret = ecat_bus_sim.mbx_cycle(req);
+    req->slave += n;
+    return ret;
+}
+
 static void
 hybrid_close(void)
 {
@@ -551,7 +724,7 @@ static const struct ecat_bus_ops hybrid_bus = {
     .name = "hybrid",
     .init = hybrid_init, .go_op = hybrid_go_op, .exchange = hybrid_exchange,
     .dc_time = hybrid_dc_time, .check_state = hybrid_check_state,
-    .close = hybrid_close,
+    .mbx_cycle = hybrid_mbx_cycle, .close = hybrid_close,
 };
 
 
@@ -722,13 +895,125 @@ DECL_COMMAND_FLAGS(command_ecat_master_query, HF_IN_SHUTDOWN,
                    "ecat_master_query");
 
 void
+command_ecat_master_timing_query(uint32_t *args)
+{
+    sendf("ecat_master_timing over_half=%u over_3q=%u late=%u late_run_max=%u"
+          " max_send_us=%u max_exchange_us=%u deadline_us=%u"
+          , atomic_load(&Ecat.over_half), atomic_load(&Ecat.over_3q)
+          , atomic_load(&Ecat.late_frames), atomic_load(&Ecat.late_run_max)
+          , atomic_load(&Ecat.max_send_ns) / 1000
+          , atomic_load(&Ecat.max_exchange_ns) / 1000
+          , (Ecat.cfg.cycle_ns - ECAT_DC_SYNC_OFFSET_NS) / 1000);
+}
+DECL_COMMAND_FLAGS(command_ecat_master_timing_query, HF_IN_SHUTDOWN,
+                   "ecat_master_timing_query");
+
+void
 command_ecat_master_reset_stats(uint32_t *args)
 {
     atomic_store(&Ecat.max_latency_ns, 0);
     atomic_store(&Ecat.wkc_errors, 0);
+    atomic_store(&Ecat.over_half, 0);
+    atomic_store(&Ecat.over_3q, 0);
+    atomic_store(&Ecat.late_frames, 0);
+    atomic_store(&Ecat.late_run, 0);
+    atomic_store(&Ecat.late_run_max, 0);
+    atomic_store(&Ecat.max_send_ns, 0);
+    atomic_store(&Ecat.max_exchange_ns, 0);
 }
 DECL_COMMAND_FLAGS(command_ecat_master_reset_stats, HF_IN_SHUTDOWN,
                    "ecat_master_reset_stats");
+
+static void
+sdo_send_result(uint8_t seq, int32_t status, uint32_t value, uint8_t size
+                , uint32_t abort_code, const uint8_t *data)
+{
+    sendf("ecat_sdo_result seq=%c status=%i value=%u size=%c abort=%u"
+          " data=%*s", seq, status, value, size, abort_code
+          , data ? size : 0, data);
+}
+
+// Queue a mailbox (SDO) or register request for the mgmt thread
+static void
+sdo_start(uint8_t seq, uint8_t type, uint8_t slave, uint8_t write
+          , uint16_t index, uint8_t sub, uint8_t size, uint32_t value
+          , uint32_t timeout_ms)
+{
+    int state = atomic_load(&Ecat.sdo_state);
+    if (state == SDO_DONE)
+        // Previous result not collected - drop it
+        atomic_store(&Ecat.sdo_state, state = SDO_IDLE);
+    int bs = atomic_load(&Ecat.bus_state);
+    int32_t status = SDO_ST_PENDING;
+    if (state != SDO_IDLE)
+        status = SDO_ST_BUSY;
+    else if (!Ecat.configured || (bs != BS_OP && bs != BS_ERROR)
+             || !atomic_load(&Ecat.sdo_ready)
+             || slave >= atomic_load(&Ecat.slave_count))
+        status = SDO_ST_NOBUS;
+    else if (size < 1 || size > ECAT_SDO_MAX || (write && size > 4))
+        status = SDO_ST_ABORT;
+    if (status != SDO_ST_PENDING) {
+        sdo_send_result(seq, status, 0, 0, 0, NULL);
+        return;
+    }
+    Ecat.sdo.seq = seq;
+    Ecat.sdo.type = type;
+    Ecat.sdo.slave = slave;
+    Ecat.sdo.write = write;
+    Ecat.sdo.index = index;
+    Ecat.sdo.sub = sub;
+    Ecat.sdo.size = size;
+    Ecat.sdo.value = value;
+    Ecat.sdo.timeout_us = timeout_ms * 1000;
+    Ecat.sdo.status = SDO_ST_PENDING;
+    atomic_store_explicit(&Ecat.sdo_state, SDO_PENDING, memory_order_release);
+    sdo_send_result(seq, SDO_ST_PENDING, 0, 0, 0, NULL);
+}
+
+// Start a (non realtime) SDO transfer.  The result is polled with
+// ecat_sdo_query.  Only one transfer may be in progress.  Writes carry
+// up to 4 bytes in 'value'; reads return up to ECAT_SDO_MAX bytes ('size'
+// is the buffer size).
+void
+command_ecat_sdo_request(uint32_t *args)
+{
+    sdo_start(args[0], MBX_SDO, args[1], args[2], args[3], args[4], args[5]
+              , args[6], args[7]);
+}
+DECL_COMMAND_FLAGS(command_ecat_sdo_request, HF_IN_SHUTDOWN,
+                   "ecat_sdo_request seq=%c slave=%c write=%c index=%hu"
+                   " sub=%c size=%c value=%u timeout_ms=%u");
+
+// Read ESC registers of a slave (eg, error counters 0300h-0313h)
+void
+command_ecat_reg_request(uint32_t *args)
+{
+    sdo_start(args[0], MBX_REG, args[1], 0, args[2], 0, args[3], 0, 0);
+}
+DECL_COMMAND_FLAGS(command_ecat_reg_request, HF_IN_SHUTDOWN,
+                   "ecat_reg_request seq=%c slave=%c addr=%hu size=%c");
+
+void
+command_ecat_sdo_query(uint32_t *args)
+{
+    uint8_t seq = args[0];
+    int state = atomic_load_explicit(&Ecat.sdo_state, memory_order_acquire);
+    if (state == SDO_PENDING && Ecat.sdo.seq == seq) {
+        sdo_send_result(seq, SDO_ST_PENDING, 0, 0, 0, NULL);
+        return;
+    }
+    if (state != SDO_DONE || Ecat.sdo.seq != seq) {
+        sdo_send_result(seq, SDO_ST_BUSY, 0, 0, 0, NULL);
+        return;
+    }
+    sdo_send_result(seq, Ecat.sdo.status, Ecat.sdo.value
+                    , Ecat.sdo.result_size, Ecat.sdo.abort_code
+                    , Ecat.sdo.write ? NULL : Ecat.sdo.data);
+    atomic_store(&Ecat.sdo_state, SDO_IDLE);
+}
+DECL_COMMAND_FLAGS(command_ecat_sdo_query, HF_IN_SHUTDOWN,
+                   "ecat_sdo_query seq=%c");
 
 void
 command_ecat_sim_fault(uint32_t *args)

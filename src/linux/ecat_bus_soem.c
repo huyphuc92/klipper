@@ -34,6 +34,9 @@
 enum { O_CW = 0, O_TPOS = 2 };
 enum { I_ERR = 0, I_SW = 2, I_POS = 4, I_TRQ = 8, I_FERR = 10, I_DI = 24 };
 
+// Timeout of one non cyclic datagram sent from the realtime thread
+#define MBX_DATAGRAM_TIMEOUT_US 300
+
 static struct {
     ecx_contextt ctx;
     uint8_t iomap[4096];
@@ -275,10 +278,23 @@ soem_dc_time(void)
     return Soem.ctx.DCtime;
 }
 
+// Called from the realtime thread (about once per second, never in the
+// same cycle as a mailbox datagram): one broadcast read of the AL status
+// register, which returns the OR of all slaves' states.  Only when that
+// shows a problem is the (slow) per slave ecx_readstate() used to build
+// the error message - the bus is going down at that point anyway.
 static int
 soem_check_state(char *errbuf, int errlen)
 {
     ecx_contextt *ctx = &Soem.ctx;
+    uint16_t al = 0;
+    int wkc = ecx_BRD(&ctx->port, 0, ECT_REG_ALSTAT, sizeof(al), &al
+                      , MBX_DATAGRAM_TIMEOUT_US);
+    if (wkc <= 0)
+        return 0;   // lost datagram - a dead bus shows up as WKC errors
+    al = etohs(al);
+    if (wkc >= ctx->slavecount && (al & 0x1f) == EC_STATE_OPERATIONAL)
+        return 0;
     ecx_readstate(ctx);
     int i;
     for (i=1; i<=ctx->slavecount; i++) {
@@ -290,7 +306,182 @@ soem_check_state(char *errbuf, int errlen)
             return -1;
         }
     }
+    if (wkc < ctx->slavecount) {
+        snprintf(errbuf, errlen, "AL status read: %d of %d slaves answered"
+                 , wkc, ctx->slavecount);
+        return -1;
+    }
     return 0;
+}
+
+/****************************************************************
+ * Mailbox access from the realtime thread (one datagram per cycle)
+ ****************************************************************/
+
+#define MBX_MAX_TRIES 50        // failed datagrams before giving up
+#define MBX_HDR 6               // mailbox header size
+#define SM_MBX_FULL 0x08        // SM status bit "mailbox full"
+
+enum { MS_START, MS_CHECK_IN, MS_FLUSH, MS_SEND, MS_WAIT, MS_READ };
+
+static uint8_t MbxBuf[EC_MAXMBX + 1];
+
+static int
+mbx_finish(struct ecat_mbx_req *r, int ret, uint32_t abort_code)
+{
+    r->ret = ret;
+    r->abort_code = ret ? (abort_code ? abort_code : SDO_ABORT_TIMEOUT) : 0;
+    if (ret)
+        r->result_size = 0;
+    return 1;
+}
+
+static int
+mbx_datagram_failed(struct ecat_mbx_req *r)
+{
+    if (++r->tries > MBX_MAX_TRIES)
+        return mbx_finish(r, -1, SDO_ABORT_TIMEOUT);
+    return 0;
+}
+
+// Build a CoE SDO request (expedited download or upload) in MbxBuf
+static void
+mbx_build_sdo(ec_slavet *s, struct ecat_mbx_req *r)
+{
+    memset(MbxBuf, 0, s->mbx_l);
+    s->mbx_cnt = ec_nextmbxcnt(s->mbx_cnt);
+    p16(&MbxBuf[0], 10);                        // length after header
+    p16(&MbxBuf[2], 0);                         // address
+    MbxBuf[4] = 0;                              // channel / priority
+    MbxBuf[5] = ECT_MBXT_COE | (s->mbx_cnt << 4);
+    p16(&MbxBuf[6], ECT_COES_SDOREQ << 12);     // CoE header
+    if (r->write) {
+        // Expedited download, 'size' bytes
+        MbxBuf[8] = 0x23 | ((4 - r->size) << 2);
+        memcpy(&MbxBuf[12], r->data, r->size);
+    } else {
+        MbxBuf[8] = ECT_SDO_UP_REQ;
+    }
+    p16(&MbxBuf[9], r->index);
+    MbxBuf[11] = r->sub;
+}
+
+// Parse a mailbox read from the slave.  Returns 1 if it answered the
+// request (and finished it), 0 if it was something else (eg, emergency)
+static int
+mbx_parse(struct ecat_mbx_req *r)
+{
+    uint16_t len = g16(&MbxBuf[0]);
+    uint8_t type = MbxBuf[5] & 0x0f;
+    if (type == ECT_MBXT_ERR)
+        return mbx_finish(r, -1, SDO_ABORT_GENERAL);
+    if (type != ECT_MBXT_COE || len < 10)
+        return 0;
+    uint16_t service = g16(&MbxBuf[6]) >> 12;
+    if (service != ECT_COES_SDORES && service != ECT_COES_SDOREQ)
+        return 0;   // emergency etc - keep waiting for the answer
+    uint8_t cmd = MbxBuf[8];
+    uint16_t index = g16(&MbxBuf[9]);
+    uint8_t sub = MbxBuf[11];
+    if (cmd == ECT_SDO_ABORT)
+        return mbx_finish(r, -1, g32(&MbxBuf[12]));
+    if (index != r->index || sub != r->sub)
+        return 0;
+    if (r->write) {
+        if ((cmd & 0xe0) != 0x60)
+            return mbx_finish(r, -1, SDO_ABORT_GENERAL);
+        r->result_size = r->size;
+        return mbx_finish(r, 0, 0);
+    }
+    if ((cmd & 0xe0) != 0x40)
+        return mbx_finish(r, -1, SDO_ABORT_GENERAL);
+    int size;
+    const uint8_t *src;
+    if (cmd & 0x02) {
+        // Expedited: up to 4 bytes in the command itself
+        size = (cmd & 0x01) ? 4 - ((cmd >> 2) & 0x03) : 4;
+        src = &MbxBuf[12];
+    } else {
+        // Normal (non segmented) upload: size then data
+        size = g32(&MbxBuf[12]);
+        src = &MbxBuf[16];
+        if (size > len - 10 || size > EC_MAXMBX - 16)
+            return mbx_finish(r, -1, 0x06070012);   // segmented: unsupported
+    }
+    if (size > r->size)
+        return mbx_finish(r, -1, 0x06070012);
+    memcpy(r->data, src, size);
+    r->result_size = size;
+    return mbx_finish(r, 0, 0);
+}
+
+static int
+soem_mbx_cycle(struct ecat_mbx_req *r)
+{
+    ecx_contextt *ctx = &Soem.ctx;
+    if (r->slave < 0 || r->slave >= Soem.slave_count)
+        return mbx_finish(r, -1, SDO_ABORT_GENERAL);
+    ec_slavet *s = &ctx->slavelist[r->slave + 1];
+    uint16_t adr = s->configadr;
+    uint8_t smstat = 0;
+    int wkc;
+    if (r->type == ECAT_MBX_REG) {
+        wkc = ecx_FPRD(&ctx->port, adr, r->index, r->size, r->data
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        r->result_size = r->size;
+        return mbx_finish(r, 0, 0);
+    }
+    if (!s->mbx_l || s->mbx_l > EC_MAXMBX || !s->mbx_rl
+        || s->mbx_rl > EC_MAXMBX || !(s->mbx_proto & ECT_MBXPROT_COE))
+        return mbx_finish(r, -1, 0x06010000);
+    if (++r->cycles > r->timeout_cycles)
+        return mbx_finish(r, -1, SDO_ABORT_TIMEOUT);
+    switch (r->step) {
+    case MS_START:
+    case MS_CHECK_IN:
+        // Discard any stale message (eg, emergency) in the input mailbox
+        wkc = ecx_FPRD(&ctx->port, adr, ECT_REG_SM1STAT, 1, &smstat
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        r->step = (smstat & SM_MBX_FULL) ? MS_FLUSH : MS_SEND;
+        return 0;
+    case MS_FLUSH:
+        wkc = ecx_FPRD(&ctx->port, adr, s->mbx_ro, s->mbx_rl, MbxBuf
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        r->step = MS_CHECK_IN;
+        return 0;
+    case MS_SEND:
+        mbx_build_sdo(s, r);
+        wkc = ecx_FPWR(&ctx->port, adr, s->mbx_wo, s->mbx_l, MbxBuf
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        r->step = MS_WAIT;
+        return 0;
+    case MS_WAIT:
+        wkc = ecx_FPRD(&ctx->port, adr, ECT_REG_SM1STAT, 1, &smstat
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        if (smstat & SM_MBX_FULL)
+            r->step = MS_READ;
+        return 0;
+    case MS_READ:
+        wkc = ecx_FPRD(&ctx->port, adr, s->mbx_ro, s->mbx_rl, MbxBuf
+                       , MBX_DATAGRAM_TIMEOUT_US);
+        if (wkc <= 0)
+            return mbx_datagram_failed(r);
+        if (mbx_parse(r))
+            return 1;
+        r->step = MS_WAIT;  // not our answer - wait for the next message
+        return 0;
+    }
+    return mbx_finish(r, -1, SDO_ABORT_GENERAL);
 }
 
 static void
@@ -311,5 +502,5 @@ const struct ecat_bus_ops ecat_bus_soem = {
     .name = "soem",
     .init = soem_init, .go_op = soem_go_op, .exchange = soem_exchange,
     .dc_time = soem_dc_time, .check_state = soem_check_state,
-    .close = soem_close,
+    .mbx_cycle = soem_mbx_cycle, .close = soem_close,
 };
