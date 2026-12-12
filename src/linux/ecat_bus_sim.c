@@ -28,7 +28,7 @@ enum {
 struct sim_slave {
     uint16_t statusword, error_code, last_cw;
     int32_t actual, last_target;
-    double actual_f;
+    double actual_frac; // sub-count part of the simulated position
     uint32_t delay;
     int64_t max_step;
     volatile uint16_t inject_error;
@@ -52,7 +52,7 @@ sim_init(const struct ecat_bus_config *cfg, char *errbuf, int errlen)
         s->statusword = SW_SOD;
         // Give each simulated drive a different multi-turn position
         s->actual = s->last_target = SIM_INITIAL_POSITION + i * 1000000;
-        s->actual_f = s->actual;
+        s->actual_frac = 0.;
         s->max_step = (int64_t)SIM_MAX_RPM * SIM_COUNTS_PER_REV
                       / 60. / cycles_per_sec;
     }
@@ -144,14 +144,19 @@ sim_slave_cycle(struct sim_slave *s, const struct ecat_pdo_out *o)
             sim_fault(s, 0x8611);
             return;
         }
-        double diff = (double)(int32_t)(target - (int32_t)s->actual_f);
-        s->actual_f += diff * 0.5;
-        s->actual = (int32_t)(int64_t)s->actual_f;
-        int32_t ferr = target - s->actual;
+        // Positions are 32 bit counters that wrap around like on a real
+        // drive (the extruder passes 2^31 counts after ~8 m of filament),
+        // so only work with wrapped differences.
+        int32_t diff = (int32_t)((uint32_t)target - (uint32_t)s->actual);
+        double move = diff * 0.5 + s->actual_frac;
+        int64_t whole = (int64_t)move;
+        s->actual_frac = move - whole;
+        s->actual = (int32_t)((uint32_t)s->actual + (uint32_t)whole);
+        int32_t ferr = (int32_t)((uint32_t)target - (uint32_t)s->actual);
         if (ferr > SIM_FOLLOWING_LIMIT || ferr < -SIM_FOLLOWING_LIMIT)
             sim_fault(s, 0x8611);
     } else {
-        s->actual_f = s->actual;
+        s->actual_frac = 0.;
     }
 }
 
@@ -165,7 +170,8 @@ sim_exchange(const struct ecat_pdo_out *out, struct ecat_pdo_in *in, int count)
         in[i].statusword = s->statusword;
         in[i].error_code = s->error_code;
         in[i].position_actual = s->actual;
-        in[i].following_error = s->last_target - s->actual;
+        in[i].following_error = (int32_t)((uint32_t)s->last_target
+                                             - (uint32_t)s->actual);
         in[i].torque_actual = s->statusword == SW_OE ? 25 : 0;
         in[i].digital_inputs = s->inputs;
     }

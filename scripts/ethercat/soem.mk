@@ -6,7 +6,8 @@
 #
 # Usage (from the top of the Klipper tree):
 #   make -f scripts/ethercat/soem.mk SOEM_DIR=lib/soem SOEM_OUT=out/soem/
-# Produces $(SOEM_OUT)libsoem.a, $(SOEM_OUT)slaveinfo and the generated
+# Produces $(SOEM_OUT)libsoem.a, $(SOEM_OUT)slaveinfo, ecat_test, ecat_sdo
+# and the generated
 # header $(SOEM_OUT)include/soem/ec_options.h
 
 SOEM_DIR ?= lib/soem
@@ -24,7 +25,8 @@ SOEM_INC := -I$(SOEM_OUT)include -I$(SOEM_DIR)/include -I$(SOEM_DIR)/osal \
     -I$(SOEM_DIR)/osal/linux -I$(SOEM_DIR)/oshw/linux
 SOEM_CFLAGS := -O2 -g -Wall $(SOEM_INC)
 
-all: $(SOEM_OUT)libsoem.a $(SOEM_OUT)slaveinfo $(SOEM_OUT)ecat_test
+all: $(SOEM_OUT)libsoem.a $(SOEM_OUT)slaveinfo $(SOEM_OUT)ecat_test \
+    $(SOEM_OUT)ecat_sdo
 
 $(SOEM_OUT)include/soem/ec_options.h: $(SOEM_DIR)/include/soem/ec_options.h.in
 	@echo "  Generating $@"
@@ -41,6 +43,11 @@ $(SOEM_OUT)libsoem.a: $(SOEM_OBJS)
 	@$(AR) rcs $@.tmp $^ && mv $@.tmp $@
 
 $(SOEM_OUT)slaveinfo: $(SOEM_DIR)/samples/slaveinfo/slaveinfo.c $(SOEM_OUT)libsoem.a
+	@echo "  Linking $@"
+	@$(CC) $(SOEM_CFLAGS) $< $(SOEM_OUT)libsoem.a -lpthread -lrt -o $@
+
+# Read/write/store Omron 2200h (Communications Error Setting)
+$(SOEM_OUT)ecat_sdo: scripts/ethercat/ecat_sdo.c $(SOEM_OUT)libsoem.a
 	@echo "  Linking $@"
 	@$(CC) $(SOEM_CFLAGS) $< $(SOEM_OUT)libsoem.a -lpthread -lrt -o $@
 
