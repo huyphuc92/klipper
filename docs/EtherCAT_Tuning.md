@@ -86,6 +86,13 @@ cùng cách.
 Mục tiêu: biết drive có lỡ khung nào không (tiền thân của lỗi 83.03) để
 canh tải hệ thống, không chỉ dựa vào độ trễ đo ở master.
 
+* **Phía master** (viết ở luồng in thử): luồng realtime đo thời điểm gửi
+  khung so với hạn trước SYNC0, đếm khung gửi muộn hơn 50% / 75% chu kỳ, số
+  khung trễ hạn và chuỗi trễ liên tiếp dài nhất (`ecat_master_timing_query`).
+  Hiện ở dòng `frame timing` của `ETHERCAT_STATUS`, các cột CSV
+  `late_frames`, `late_run_max`, `max_send_us`, `send_over_3q`, và cảnh báo
+  trên console khi có khung trễ (`late_frame_warning: True` trong
+  `[ethercat]`).
 * **Bộ đếm của drive** `1C32h:0B` (SM-Event Missed: số lần dữ liệu đầu ra
   không cập nhật kịp vì lỡ sự kiện SM) và `1C32h:0C` (Cycle Time Too Small:
   drive chưa xử lý xong trước sự kiện kế tiếp). Klipper đọc bằng SDO mỗi
